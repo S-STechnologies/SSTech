@@ -1,0 +1,16 @@
+html {
+  min-width: 320px;
+  min-height: 100%;
+  scroll-behavior: smooth;
+}
+
+button:focus-visible,
+a:focus-visible {
+  outline: 3px solid rgba(8, 126, 139, .36);
+  outline-offset: 3px;
+}
+
+::selection {
+  background: #c7e7e9;
+  color: #18343b;
+}

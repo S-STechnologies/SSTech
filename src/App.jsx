@@ -1,0 +1,880 @@
+import { useEffect, useMemo, useState } from 'react'
+import companyLogo from './assets/company-logo.png'
+import { calculateQuoteSummary } from './data/portalData'
+import './App.css'
+
+const emptySummary = {
+  totalOrders: 0,
+  pendingOrders: 0,
+  openTickets: 0,
+  resolvedTickets: 0,
+  newEnquiries: 0,
+}
+
+async function api(path, options = {}) {
+  const headers = new Headers(options.headers)
+  if (options.body && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json')
+  }
+  const response = await fetch(`/api${path}`, {
+    ...options,
+    headers,
+    credentials: 'same-origin',
+  })
+  if (response.status === 204) return null
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.error || 'The request could not be completed.')
+  return data
+}
+
+const money = (amount) =>
+  new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    maximumFractionDigits: 0,
+  }).format(amount || 0)
+
+function App() {
+  const [section, setSection] = useState('orders')
+  const [clientMode, setClientMode] = useState('order')
+  const [employee, setEmployee] = useState(null)
+  const [products, setProducts] = useState([])
+  const [services, setServices] = useState([])
+  const [cart, setCart] = useState([])
+  const [activeOrder, setActiveOrder] = useState(null)
+  const [activeTicket, setActiveTicket] = useState(null)
+  const [activeEnquiry, setActiveEnquiry] = useState(null)
+  const [queue, setQueue] = useState('tickets')
+  const [search, setSearch] = useState('')
+  const [summary, setSummary] = useState(emptySummary)
+  const [records, setRecords] = useState([])
+  const [editing, setEditing] = useState(null)
+  const [ticketHistory, setTicketHistory] = useState([])
+  const [formError, setFormError] = useState('')
+  const [dashboardError, setDashboardError] = useState('')
+  const [importMessage, setImportMessage] = useState('')
+  const [loginError, setLoginError] = useState('')
+  const [editError, setEditError] = useState('')
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    let cancelled = false
+    Promise.all([api('/auth/me'), api('/products'), api('/services')])
+      .then(([auth, productList, serviceList]) => {
+        if (cancelled) return
+        setEmployee(auth.employee)
+        setProducts(productList)
+        setServices(serviceList)
+        setLoading(false)
+      })
+      .catch((error) => {
+        if (cancelled) return
+        setLoginError(error.message)
+        setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!employee) return
+    let cancelled = false
+    Promise.all([
+      api('/management/summary'),
+      api(`/management/${queue}?q=${encodeURIComponent(search)}`),
+    ])
+      .then(([nextSummary, nextRecords]) => {
+        if (cancelled) return
+        setSummary(nextSummary)
+        setRecords(nextRecords)
+        setDashboardError('')
+      })
+      .catch((error) => {
+        if (!cancelled) setDashboardError(error.message)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [employee, queue, search])
+
+  const orderSummary = useMemo(
+    () =>
+      calculateQuoteSummary(
+        cart.map((item) => ({
+          ...item,
+          unitPrice: item.price,
+          taxRate: item.taxRate,
+        })),
+      ),
+    [cart],
+  )
+
+  const queues = [
+    { id: 'tickets', label: 'Support tickets', count: summary.openTickets },
+    { id: 'enquiries', label: 'New enquiries', count: summary.newEnquiries },
+    { id: 'orders', label: 'Orders', count: summary.totalOrders },
+    { id: 'products', label: 'Products', count: products.length },
+    { id: 'services', label: 'Services', count: services.length },
+    { id: 'customers', label: 'Customers', count: 0 },
+  ]
+
+  function addProduct(event) {
+    const product = products.find((item) => item.id === event.target.value)
+    if (!product) return
+    setCart((items) =>
+      items.some((item) => item.id === product.id)
+        ? items
+        : [...items, { ...product, qty: 1, discount: product.defaultDiscount || 0 }],
+    )
+    event.target.value = ''
+    setFormError('')
+  }
+
+  function updateOrderField(id, field, value) {
+    setCart((items) =>
+      items.map((item) => {
+        if (item.id !== id) return item
+        if (field === 'qty') {
+          const requested = Number(value)
+          const quantity = Number.isSafeInteger(requested) ? requested : 1
+          return {
+            ...item,
+            qty: Math.min(
+              item.quantityOnHand,
+              Math.max(1, quantity),
+            ),
+          }
+        }
+        return { ...item, [field]: value }
+      }),
+    )
+  }
+
+  async function placeOrder(event) {
+    event.preventDefault()
+    setFormError('')
+    if (!cart.length) {
+      setFormError('Add at least one product to continue.')
+      return
+    }
+    const form = new FormData(event.currentTarget)
+    const orderedItems = cart.map((item) => ({ ...item }))
+    try {
+      const result = await api('/orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          customerName: form.get('customerName'),
+          companyName: form.get('company'),
+          email: form.get('email'),
+          phone: form.get('phone'),
+          address: form.get('address'),
+          deliveryAddress: form.get('deliveryAddress'),
+          serviceId: form.get('service'),
+          paymentTerms: form.get('paymentTerm'),
+          expectedDelivery: form.get('expectedDelivery'),
+          notes: form.get('notes'),
+          items: cart.map((item) => ({
+            productId: item.id,
+            quantity: item.qty,
+          })),
+        }),
+      })
+      setActiveOrder({
+        ...result,
+        customerName: String(form.get('customerName')),
+        companyName: String(form.get('company')),
+        email: String(form.get('email')),
+        deliveryAddress: String(form.get('deliveryAddress')),
+        paymentTerms: String(form.get('paymentTerm')),
+        serviceName: services.find((service) => service.id === form.get('service'))?.name || '',
+        items: orderedItems,
+      })
+      setCart([])
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    } catch (error) {
+      setFormError(error.message)
+    }
+  }
+
+  function downloadOrder(order) {
+    const safe = (value) =>
+      String(value ?? '').replace(/[&<>"']/g, (character) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      })[character])
+    const rows = order.items
+      .map((item) => {
+        const total = calculateQuoteSummary([{
+          ...item,
+          qty: item.qty,
+          unitPrice: item.price,
+          taxRate: item.taxRate,
+          discount: item.discount || 0,
+        }]).grandTotal
+        return `<tr><td>${safe(item.name)}<br><small>${safe(item.sku)}</small></td><td>${item.qty}</td><td>${money(item.price)}</td><td>${money(total)}</td></tr>`
+      })
+      .join('')
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Order ${safe(order.orderId)}</title><style>body{font:15px Arial,sans-serif;max-width:800px;margin:48px auto;color:#1c2b3a}header{border-bottom:2px solid #087e8b;padding-bottom:20px}h1{color:#087e8b}table{width:100%;border-collapse:collapse;margin:24px 0}th,td{text-align:left;padding:12px;border-bottom:1px solid #dce5e9}th{background:#f2f7f8}.total{text-align:right;font-size:20px;font-weight:bold}</style></head><body><header><h1>S S Technologies</h1><p>Order confirmation</p></header><h2>${safe(order.orderId)}</h2><p>Customer: ${safe(order.customerName)}<br>Company: ${safe(order.companyName)}<br>Email: ${safe(order.email)}<br>Delivery address: ${safe(order.deliveryAddress)}</p><table><thead><tr><th>Product</th><th>Qty</th><th>Unit price</th><th>Total incl. tax</th></tr></thead><tbody>${rows}</tbody></table><p class="total">Order total: ${money(order.total)}</p><p>Service: ${safe(order.serviceName)}<br>Payment: ${safe(order.paymentTerms)}</p></body></html>`
+    const file = new Blob([html], { type: 'text/html;charset=utf-8' })
+    const url = URL.createObjectURL(file)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${order.orderId}.html`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  async function raiseTicket(event) {
+    event.preventDefault()
+    setFormError('')
+    const form = new FormData(event.currentTarget)
+    try {
+      const ticket = await api('/tickets', {
+        method: 'POST',
+        body: form,
+      })
+      setActiveTicket({
+        ...ticket,
+        customerName: String(form.get('customerName')),
+      })
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    } catch (error) {
+      setFormError(error.message)
+    }
+  }
+
+  async function submitEnquiry(event) {
+    event.preventDefault()
+    setFormError('')
+    const form = new FormData(event.currentTarget)
+    try {
+      const enquiry = await api('/enquiries', {
+        method: 'POST',
+        body: JSON.stringify(Object.fromEntries(form.entries())),
+      })
+      setActiveEnquiry(enquiry)
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    } catch (error) {
+      setFormError(error.message)
+    }
+  }
+
+  async function signOut() {
+    try {
+      await api('/auth/logout', { method: 'POST' })
+      setEmployee(null)
+      setSection('orders')
+      setQueue('tickets')
+    } catch (error) {
+      setLoginError(error.message)
+    }
+  }
+
+  async function signIn(event) {
+    event.preventDefault()
+    setLoginError('')
+    const form = new FormData(event.currentTarget)
+    try {
+      const result = await api('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: String(form.get('email')).trim(),
+          password: String(form.get('password')),
+        }),
+      })
+      setEmployee(result.employee)
+      setSection('employees')
+    } catch (error) {
+      setLoginError(error.message)
+    }
+  }
+
+  async function importBrowserData() {
+    setDashboardError('')
+    setImportMessage('')
+    try {
+      const saved = window.localStorage.getItem('sst-service-portal')
+      if (!saved) {
+        setImportMessage('No saved browser records were found.')
+        return
+      }
+      const legacyRecords = JSON.parse(saved)
+      const imported = await api('/management/import-browser-data', {
+        method: 'POST',
+        body: JSON.stringify(legacyRecords),
+      })
+      setImportMessage(
+        `Imported ${imported.orders} orders, ${imported.tickets} tickets, and ${imported.enquiries} enquiries.`,
+      )
+      const [nextSummary, nextRecords] = await Promise.all([
+        api('/management/summary'),
+        api(`/management/${queue}?q=${encodeURIComponent(search)}`),
+      ])
+      setSummary(nextSummary)
+      setRecords(nextRecords)
+    } catch (error) {
+      setDashboardError(error.message)
+    }
+  }
+
+  async function startEditing(type, record) {
+    setEditError('')
+    setTicketHistory([])
+    setEditing({ type, key: record?.id || '', isNew: !record, data: record ? { ...record } : {} })
+    if (type === 'tickets' && record) {
+      try {
+        setTicketHistory(
+          await api(`/management/tickets/${encodeURIComponent(record.id)}/history`),
+        )
+      } catch (error) {
+        setEditError(error.message)
+      }
+    }
+  }
+
+  const setEditField = (field, value) =>
+    setEditing((current) => ({
+      ...current,
+      data: { ...current.data, [field]: value },
+    }))
+
+  async function saveEdit(event) {
+    event.preventDefault()
+    setEditError('')
+    const { type, key, isNew, data } = editing
+    const routes = {
+      tickets: { path: `/management/tickets/${encodeURIComponent(key)}`, method: 'PUT' },
+      orders: { path: `/management/orders/${encodeURIComponent(key)}`, method: 'PUT' },
+      enquiries: { path: `/management/enquiries/${encodeURIComponent(key)}`, method: 'PUT' },
+      products: {
+        path: isNew ? '/management/products' : `/management/products/${encodeURIComponent(key)}`,
+        method: isNew ? 'POST' : 'PUT',
+      },
+      services: {
+        path: isNew ? '/management/services' : `/management/services/${encodeURIComponent(key)}`,
+        method: isNew ? 'POST' : 'PUT',
+      },
+    }
+    const route = routes[type]
+    const payload =
+      type === 'tickets'
+        ? {
+            status: data.status,
+            assignedEmployee: data.assignedEmployee || '',
+            resolutionNotes: data.resolutionNotes || '',
+            response: data.response || '',
+          }
+        : type === 'orders'
+          ? {
+              status: data.status,
+              assignedEmployee: data.assignedEmployee || '',
+              trackingId: data.trackingId || '',
+            }
+          : type === 'enquiries'
+            ? {
+                status: data.status,
+                employeeRemarks: data.employeeRemarks || '',
+              }
+            : type === 'products'
+              ? {
+                  name: data.name || '',
+                  brand: data.brand || '',
+                  model: data.model || '',
+                  sku: data.sku || '',
+                  description: data.description || '',
+                  price: Number(data.price),
+                  defaultDiscount: Number(data.defaultDiscount || 0),
+                  taxRate: Number(data.taxRate),
+                  warrantyPeriod: data.warrantyPeriod || '',
+                  availabilityStatus: data.availabilityStatus || 'Available',
+                  quantityOnHand: Number(data.quantityOnHand ?? 0),
+                }
+              : {
+                  name: data.name || '',
+                  category: data.category || '',
+                  description: data.description || '',
+                  price: data.price ?? '',
+                  status: data.status || 'Active',
+                }
+    try {
+      await api(route.path, {
+        method: route.method,
+        body: JSON.stringify(payload),
+      })
+      setEditing(null)
+      if (type === 'products') {
+        setProducts(await api('/products'))
+      } else if (type === 'services') {
+        setServices(await api('/services'))
+      }
+      const nextRecords = await api(
+        `/management/${queue}?q=${encodeURIComponent(search)}`,
+      )
+      setRecords(nextRecords)
+      setSummary(await api('/management/summary'))
+    } catch (error) {
+      setEditError(error.message)
+    }
+  }
+
+  async function deleteProduct(product) {
+    if (!window.confirm(`Delete ${product.name}? Products used in orders cannot be deleted.`)) {
+      return
+    }
+    setDashboardError('')
+    try {
+      await api(`/management/products/${encodeURIComponent(product.id)}`, {
+        method: 'DELETE',
+      })
+      setRecords((current) => current.filter((record) => record.id !== product.id))
+      setProducts(await api('/products'))
+    } catch (error) {
+      setDashboardError(error.message)
+    }
+  }
+
+  function renderClientOrder() {
+    if (activeOrder) {
+      return (
+        <section className="confirmation-page">
+          <div className="confirmation-banner">
+            <span className="success-mark">✓</span>
+            <div>
+              <p className="eyebrow">REQUEST RECEIVED</p>
+              <h1>Thank you, {activeOrder.customerName}.</h1>
+              <p>Our team will contact you to confirm your quote and next steps.</p>
+            </div>
+          </div>
+          <article className="panel order-detail-panel">
+            <div className="panel-heading">
+              <div><span className="eyebrow">REQUEST REFERENCE</span><h2>{activeOrder.orderId}</h2></div>
+              <span className="status-pill">{activeOrder.status}</span>
+            </div>
+            <div className="order-items">
+              {activeOrder.items.map((item) => (
+                <div className="order-item" key={item.id}>
+                  <span className="product-icon">▦</span>
+                  <span className="product-copy"><strong>{item.name}</strong><small>{item.sku} · Qty {item.qty}</small></span>
+                  <strong>{money(calculateQuoteSummary([{
+                    ...item,
+                    qty: item.qty,
+                    unitPrice: item.price,
+                    taxRate: item.taxRate,
+                    discount: item.discount || 0,
+                  }]).grandTotal)}</strong>
+                </div>
+              ))}
+            </div>
+            <div className="grand-total"><span>Estimated total (incl. tax)</span><strong>{money(activeOrder.total)}</strong></div>
+            <p className="detail-service">Service: {activeOrder.serviceName} · Payment: {activeOrder.paymentTerms}</p>
+            <div className="button-row">
+              <button className="button button-primary" onClick={() => downloadOrder(activeOrder)}>Download order</button>
+              <button className="button button-secondary" onClick={() => window.print()}>Print</button>
+              <button className="text-button" onClick={() => setActiveOrder(null)}>Submit another quote request</button>
+            </div>
+          </article>
+        </section>
+      )
+    }
+    return (
+      <section className="orders-page">
+        <div className="page-intro">
+          <div>
+            <p className="eyebrow">S S Technologies · ORDER DESK</p>
+            <h1>Let’s get you <span>set up.</span></h1>
+            <p>Tell us what your business needs. Our team will take it from here.</p>
+          </div>
+          <div className="intro-badge"><span>01</span><div><strong>Personalised service</strong><small>From quote to delivery</small></div></div>
+        </div>
+        <div className="form-layout">
+          <form className="panel order-form" onSubmit={placeOrder}>
+            <div className="step-heading">
+              <span className="step-number">01</span>
+              <div><h2>What do you need?</h2><p>Choose a service and add the products you’d like a quote for.</p></div>
+            </div>
+            <label className="field-label" htmlFor="service">Service required <span>*</span></label>
+            <select id="service" name="service" required defaultValue="">
+              <option value="" disabled>Select a service</option>
+              {services.map((service) => <option key={service.id} value={service.id}>{service.name}</option>)}
+            </select>
+            <label className="field-label" htmlFor="product-select">Add products</label>
+            <select id="product-select" className="product-select" defaultValue="" onChange={addProduct}>
+              <option value="" disabled>Select a product to add</option>
+              {products.length === 0 && <option value="" disabled>No products currently in stock</option>}
+              {products.map((product) => (
+                <option key={product.id} value={product.id}>{product.name} · {money(product.price)} · {product.quantityOnHand} in stock</option>
+              ))}
+            </select>
+            {cart.length > 0 && (
+              <div className="cart-table">
+                {cart.map((item) => (
+                  <div className="cart-row" key={item.id}>
+                    <span className="product-icon">▦</span>
+                    <span className="product-copy"><strong>{item.name}</strong><small>{item.sku} · {item.quantityOnHand} in stock · {item.warrantyPeriod || 'Warranty details on request'}</small></span>
+                    <label className="qty-control"><span className="sr-only">Quantity for {item.name}</span><input type="number" min="1" max={item.quantityOnHand} step="1" value={item.qty} onChange={(event) => updateOrderField(item.id, 'qty', event.target.value)} /></label>
+                    <strong className="line-price">{money(calculateQuoteSummary([{ ...item, qty: item.qty, unitPrice: item.price, taxRate: item.taxRate, discount: item.discount || 0 }]).grandTotal)}</strong>
+                    <button className="remove-button" type="button" aria-label={`Remove ${item.name}`} onClick={() => setCart((items) => items.filter((row) => row.id !== item.id))}>×</button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="form-divider" />
+            <div className="step-heading">
+              <span className="step-number">02</span>
+              <div><h2>Your details</h2><p>So we know where to send your personalised quote.</p></div>
+            </div>
+            <div className="field-grid">
+              <label className="field-label">Full name <span>*</span><input name="customerName" autoComplete="name" placeholder="e.g. Ramesh Kumar" required /></label>
+              <label className="field-label">Company name<input name="company" autoComplete="organization" placeholder="Your company" /></label>
+              <label className="field-label">Work email <span>*</span><input type="email" name="email" autoComplete="email" placeholder="you@company.com" required /></label>
+              <label className="field-label">Phone number <span>*</span><input type="tel" name="phone" autoComplete="tel" placeholder="+91 98765 43210" required /></label>
+              <label className="field-label">Expected delivery date<input type="date" name="expectedDelivery" min={new Date().toISOString().slice(0, 10)} /></label>
+              <label className="field-label field-wide">Billing address <span>*</span><textarea name="address" autoComplete="street-address" rows="2" placeholder="Street, city, state, PIN code" required /></label>
+              <label className="field-label field-wide">Delivery address <span>*</span><textarea name="deliveryAddress" rows="2" placeholder="Where should we deliver?" required /></label>
+            </div>
+            <div className="form-divider" />
+            <div className="field-grid">
+              <label className="field-label">Preferred payment terms
+                <select name="paymentTerm" defaultValue="Payment Due Within 10 Days">
+                  <option>Payment Due Within 10 Days</option>
+                  <option>Payment Due Within 15 Days</option>
+                  <option>Payment Due Within 30 Days</option>
+                  <option>On delivery</option>
+                </select>
+              </label>
+              <label className="field-label field-wide">Anything else we should know?
+                <textarea name="notes" rows="3" placeholder="Delivery instructions, special requirements…" />
+              </label>
+            </div>
+            {formError && <p className="form-error" role="alert">{formError}</p>}
+            <div className="submit-row">
+              <span><span className="secure-dot">✓</span> Your information is sent securely to our team</span>
+              <button className="button button-primary" type="submit">Request my quote <span aria-hidden="true">→</span></button>
+            </div>
+          </form>
+          <aside className="order-aside">
+            <article className="panel quote-card">
+              <span className="eyebrow">YOUR ESTIMATE</span>
+              <h3>Order summary</h3>
+              {cart.length ? (
+                <>
+                  <div className="estimate-lines">
+                    {cart.map((item) => {
+                      const totals = calculateQuoteSummary([{
+                        ...item,
+                        qty: item.qty,
+                        unitPrice: item.price,
+                        taxRate: item.taxRate,
+                        discount: item.discount || 0,
+                      }])
+                      return <div key={item.id}><span>{item.qty} × {item.name}</span><strong>{money(totals.grandTotal)}</strong></div>
+                    })}
+                  </div>
+                  <div className="estimate-total"><span>Estimated total, incl. tax</span><strong>{money(orderSummary.grandTotal)}</strong></div>
+                  <p className="estimate-note">Includes applicable GST. Final pricing is confirmed in your quotation.</p>
+                </>
+              ) : (
+                <p className="empty-hint">Your selected products and estimated total will appear here.</p>
+              )}
+            </article>
+            <article className="trust-card">
+              <span>✧</span><div><strong>Need a hand?</strong><p>Talk to our team at <a href="tel:+917718953563">+91 7718953563</a></p></div>
+            </article>
+            <button className="ticket-link-card" onClick={() => { setClientMode('support'); setFormError('') }}>
+              <span className="ticket-link-icon">?</span><span><strong>Technical support</strong><small>Raise a ticket with our team</small></span><span aria-hidden="true">→</span>
+            </button>
+            <button className="ticket-link-card" onClick={() => { setActiveEnquiry(null); setClientMode('enquiry'); setFormError('') }}>
+              <span className="ticket-link-icon">i</span><span><strong>Pre-sales enquiry</strong><small>Ask us before placing an order</small></span><span aria-hidden="true">→</span>
+            </button>
+          </aside>
+        </div>
+      </section>
+    )
+  }
+
+  function renderSupport() {
+    if (activeTicket) {
+      return (
+        <section className="support-page">
+          <div className="support-confirmation panel">
+            <span className="success-mark">✓</span>
+            <p className="eyebrow">SUPPORT REQUEST RECEIVED</p>
+            <h1>Thank you, {activeTicket.customerName}.</h1>
+            <p>Your case is in our support queue. Keep this reference handy.</p>
+            <div className="support-reference"><span>Ticket reference</span><strong>{activeTicket.ticketId}</strong></div>
+            <div className="response-box"><span className="eyebrow">CURRENT STATUS</span><p>Our support team will review your request.</p><span className="status-pill">{activeTicket.status}</span></div>
+            <button className="button button-secondary" onClick={() => { setActiveTicket(null); setClientMode('order') }}>Return to the order desk</button>
+          </div>
+        </section>
+      )
+    }
+    return (
+      <section className="support-page">
+        <div className="support-page-heading">
+          <p className="eyebrow">S S Technologies · CUSTOMER CARE</p>
+          <h1>Technical support</h1>
+          <p>Raise a ticket and our technical team will follow up. Fields marked * are required.</p>
+        </div>
+        <form className="panel support-form" onSubmit={raiseTicket}>
+          <div className="field-grid">
+            <label className="field-label">Customer name <span>*</span><input name="customerName" autoComplete="name" placeholder="Full name" required maxLength="120" /></label>
+            <label className="field-label">Email address <span>*</span><input name="email" type="email" autoComplete="email" placeholder="you@company.com" required /></label>
+            <label className="field-label">Contact number <span>*</span><input name="phone" type="tel" autoComplete="tel" placeholder="+91 98765 43210" required /></label>
+            <label className="field-label">Company name<input name="companyName" autoComplete="organization" placeholder="Optional" maxLength="160" /></label>
+            <label className="field-label">Issue category <span>*</span>
+              <select name="category" defaultValue="" required>
+                <option value="" disabled>Select a category</option>
+                <option>Hardware</option><option>Software</option><option>Network</option><option>Account access</option><option>Warranty</option><option>Other</option>
+              </select>
+            </label>
+            <label className="field-label">Priority <span>*</span>
+              <select name="priority" defaultValue="Medium" required>
+                <option>Low</option><option>Medium</option><option>High</option><option>Critical</option>
+              </select>
+            </label>
+            <label className="field-label field-wide">Subject <span>*</span><input name="subject" placeholder="A short summary of the issue" required maxLength="200" /></label>
+            <label className="field-label field-wide">Detailed issue description <span>*</span><textarea name="description" rows="7" placeholder="Explain what happened, which device or service is affected, and any troubleshooting you have tried…" required maxLength="10000" /></label>
+            <label className="field-label field-wide">Attachment <span className="optional-label">(optional · max 10 MB)</span><input type="file" name="attachment" accept=".jpg,.jpeg,.png,.webp,.pdf,.doc,.docx" /></label>
+          </div>
+          {formError && <p className="form-error" role="alert">{formError}</p>}
+          <div className="submit-row">
+            <span><span className="secure-dot">✓</span> Your ticket is visible only to authorized employees</span>
+            <button className="button button-primary" type="submit">Submit support ticket <span aria-hidden="true">→</span></button>
+          </div>
+        </form>
+      </section>
+    )
+  }
+
+  function renderEnquiry() {
+    if (activeEnquiry) {
+      return (
+        <section className="support-page">
+          <div className="support-confirmation panel">
+            <span className="success-mark">✓</span>
+            <p className="eyebrow">ENQUIRY RECEIVED</p>
+            <h1>Thanks for reaching out.</h1>
+            <p>Our team will contact you about your enquiry.</p>
+            <div className="support-reference"><span>Query reference</span><strong>{activeEnquiry.enquiryId}</strong></div>
+            <button className="button button-secondary" onClick={() => { setActiveEnquiry(null); setClientMode('order') }}>Return to the order desk</button>
+          </div>
+        </section>
+      )
+    }
+    return (
+      <section className="support-page">
+        <div className="support-page-heading">
+          <p className="eyebrow">S S Technologies · PRE-SALES</p>
+          <h1>How can we help you plan?</h1>
+          <p>Send a general enquiry before placing an order and our team will get back to you.</p>
+        </div>
+        <form className="panel support-form" onSubmit={submitEnquiry}>
+          <div className="field-grid">
+            <label className="field-label">Customer name <span>*</span><input name="customerName" autoComplete="name" required /></label>
+            <label className="field-label">Email address <span>*</span><input name="email" type="email" autoComplete="email" required /></label>
+            <label className="field-label">Contact number <span>*</span><input name="phone" type="tel" autoComplete="tel" required /></label>
+            <label className="field-label">Company name<input name="companyName" autoComplete="organization" /></label>
+            <label className="field-label">Query category <span>*</span>
+              <select name="category" defaultValue="" required><option value="" disabled>Select a category</option><option>Products</option><option>Services</option><option>Pricing</option><option>Availability</option><option>Other</option></select>
+            </label>
+            <label className="field-label field-wide">Subject <span>*</span><input name="subject" required maxLength="200" /></label>
+            <label className="field-label field-wide">Your question <span>*</span><textarea name="description" rows="6" required maxLength="10000" /></label>
+          </div>
+          {formError && <p className="form-error" role="alert">{formError}</p>}
+          <div className="submit-row"><span>We’ll reply using the contact details provided.</span><button className="button button-primary" type="submit">Send enquiry <span aria-hidden="true">→</span></button></div>
+        </form>
+      </section>
+    )
+  }
+
+  function renderEmployeeDashboard() {
+    if (!employee) {
+      return (
+        <section className="login-page">
+          <div className="login-art">
+            <span className="login-orbit orbit-one" /><span className="login-orbit orbit-two" />
+            <div className="login-art-content"><span className="login-art-icon">S</span><p className="eyebrow">S S Technologies</p><h2>Great service<br />starts <span>behind the scenes.</span></h2><p>One place to keep every customer promise moving.</p><div className="login-mini-stat"><span>✦</span><div><strong>Operations portal</strong><small>Orders · Support · Enquiries</small></div></div></div>
+          </div>
+          <div className="login-panel">
+            <p className="eyebrow">EMPLOYEE ACCESS</p>
+            <h1>Welcome back.</h1>
+            <p className="login-subtitle">Sign in with your employee email and password.</p>
+            <form onSubmit={signIn}>
+              <label className="field-label">Work email<input type="email" name="email" autoComplete="username" placeholder="you@company.com" required /></label>
+              <label className="field-label">Password<input type="password" name="password" autoComplete="current-password" placeholder="Enter your password" required /></label>
+              {loginError && <p className="form-error" role="alert">{loginError}</p>}
+              <button className="button button-primary login-button" type="submit">Sign in to workspace <span aria-hidden="true">→</span></button>
+            </form>
+            <p className="security-note">Employee passwords are stored as salted hashes on the server.</p>
+          </div>
+        </section>
+      )
+    }
+
+    const metrics = [
+      ['Total orders', summary.totalOrders, 'orders'],
+      ['Pending orders', summary.pendingOrders, 'orders'],
+      ['Open tickets', summary.openTickets, 'tickets'],
+      ['Resolved tickets', summary.resolvedTickets, 'tickets'],
+      ['New enquiries', summary.newEnquiries, 'enquiries'],
+    ]
+    const canManageCatalog = employee.role === 'Admin'
+
+    return (
+      <section className="employee-page">
+        <div className="employee-heading">
+          <div><p className="eyebrow">S S Technologies · OPERATIONS</p><h1>Welcome, {employee.name.split(' ')[0]}.</h1><p>Manage customer requests and company records.</p></div>
+          <span className="date-chip">{employee.role}</span>
+        </div>
+        <div className="metric-grid">
+          {metrics.map(([label, count, target]) => (
+            <button className="metric-card" key={label} onClick={() => { setQueue(target); setSearch('') }}>
+              <span>{label}</span><strong>{count}</strong><small>Open workspace <span aria-hidden="true">↗</span></small>
+            </button>
+          ))}
+        </div>
+        <section className="panel queue-panel">
+          <div className="queue-header"><div><p className="eyebrow">WORKSPACE</p><h2>{queues.find((item) => item.id === queue)?.label}</h2></div><label className="queue-search"><span className="sr-only">Search {queue}</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={`Search ${queue}…`} /></label></div>
+          <div className="queue-tabs" role="tablist">
+            {queues.map((item) => (
+              <button role="tab" aria-selected={queue === item.id} className={queue === item.id ? 'queue-tab selected' : 'queue-tab'} key={item.id} onClick={() => { setQueue(item.id); setSearch('') }}>
+                {item.label}<span>{item.count}</span>
+              </button>
+            ))}
+          </div>
+          {dashboardError && <p className="form-error dashboard-error" role="alert">{dashboardError}</p>}
+          {importMessage && <p className="import-message" role="status">{importMessage}</p>}
+          <div className="table-wrap">
+            {queue === 'tickets' && (
+              <table><thead><tr><th>Ticket</th><th>Customer / issue</th><th>Priority</th><th>Assigned to</th><th>Status</th><th /></tr></thead><tbody>
+                {records.map((ticket) => <tr key={ticket.id}><td><strong>{ticket.id}</strong><small>{new Date(ticket.createdAt).toLocaleDateString()}</small></td><td><strong>{ticket.customerName}</strong><small>{ticket.subject}</small></td><td><span className={`priority priority-${ticket.priority.toLowerCase()}`}>{ticket.priority}</span></td><td>{ticket.assignedEmployee || 'Unassigned'}</td><td><span className="status-pill">{ticket.status}</span></td><td><button className="table-action" onClick={() => startEditing('tickets', ticket)}>Update</button></td></tr>)}
+              </tbody></table>
+            )}
+            {queue === 'orders' && (
+              <table><thead><tr><th>Order</th><th>Customer</th><th>Delivery</th><th>Total</th><th>Status</th><th /></tr></thead><tbody>
+                {records.map((order) => <tr key={order.id}><td><strong>{order.id}</strong><small>{new Date(order.createdAt).toLocaleDateString()}</small></td><td><strong>{order.customerName}</strong><small>{order.companyName}</small></td><td>{order.itemsSummary || order.deliveryAddress}</td><td>{money(order.totalAmount)}</td><td><span className={`status-pill status-${order.status.toLowerCase()}`}>{order.status}</span></td><td><button className="table-action" onClick={() => startEditing('orders', order)}>Edit</button></td></tr>)}
+              </tbody></table>
+            )}
+            {queue === 'enquiries' && (
+              <table><thead><tr><th>Query</th><th>Customer</th><th>Category</th><th>Subject</th><th>Status</th><th /></tr></thead><tbody>
+                {records.map((enquiry) => <tr key={enquiry.id}><td><strong>{enquiry.id}</strong><small>{new Date(enquiry.submittedAt).toLocaleDateString()}</small></td><td><strong>{enquiry.customerName}</strong><small>{enquiry.email}</small></td><td>{enquiry.category}</td><td>{enquiry.subject}</td><td><span className="status-pill">{enquiry.status}</span></td><td><button className="table-action" onClick={() => startEditing('enquiries', enquiry)}>Respond</button></td></tr>)}
+              </tbody></table>
+            )}
+            {queue === 'products' && (
+              <table><thead><tr><th>Product</th><th>Brand / model</th><th>SKU</th><th>Price</th><th>Stock</th><th>Availability</th><th /></tr></thead><tbody>
+                {records.map((product) => <tr key={product.id}><td><strong>{product.name}</strong><small>{product.description}</small></td><td>{product.brand} {product.model}</td><td>{product.sku}</td><td>{money(product.price)}</td><td>{product.quantityOnHand}</td><td>{product.availabilityStatus}</td><td>{canManageCatalog && <><button className="table-action" onClick={() => startEditing('products', product)}>Edit</button><button className="table-action" onClick={() => deleteProduct(product)}>Delete</button></>}</td></tr>)}
+              </tbody></table>
+            )}
+            {queue === 'services' && (
+              <table><thead><tr><th>Service</th><th>Category</th><th>Description</th><th>Price</th><th>Status</th><th /></tr></thead><tbody>
+                {records.map((service) => <tr key={service.id}><td><strong>{service.name}</strong></td><td>{service.category}</td><td>{service.description}</td><td>{service.price === null ? 'On request' : money(service.price)}</td><td>{service.status}</td><td>{canManageCatalog && <button className="table-action" onClick={() => startEditing('services', service)}>Edit</button>}</td></tr>)}
+              </tbody></table>
+            )}
+            {queue === 'customers' && (
+              <table><thead><tr><th>Customer</th><th>Company</th><th>Email</th><th>Contact</th><th>Address</th></tr></thead><tbody>
+                {records.map((customer) => <tr key={customer.id}><td><strong>{customer.name}</strong><small>{customer.id}</small></td><td>{customer.companyName}</td><td>{customer.email}</td><td>{customer.phone}</td><td>{customer.address}</td></tr>)}
+              </tbody></table>
+            )}
+            {!records.length && <p className="empty-table">No {queue} found.</p>}
+          </div>
+          <div className="queue-tabs dashboard-actions">
+            {canManageCatalog && <button className="button button-secondary" onClick={() => startEditing(queue, null)} disabled={!['products', 'services'].includes(queue)}>Add {queue === 'products' ? 'product' : 'service'}</button>}
+            {canManageCatalog && <button className="button button-secondary" onClick={importBrowserData}>Import saved browser records</button>}
+            <button className="button button-secondary" onClick={() => { setSearch(''); setQueue('customers') }}>Customer database</button>
+          </div>
+        </section>
+      </section>
+    )
+  }
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <a className="brand" href="#home" onClick={(event) => { event.preventDefault(); setSection('orders'); setClientMode('order'); setActiveOrder(null); setActiveTicket(null); setActiveEnquiry(null) }} aria-label="S S Technologies">
+          <span className="brand-mark"><img src={companyLogo} alt="" /></span>
+          <span>S S Technologies<span className="brand-light"></span><small>Computer Sales Service, AMC, Networking</small></span>
+        </a>
+        <nav className="main-nav" aria-label="Main navigation">
+          <button className={section === 'orders' && clientMode === 'order' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('order'); setFormError('') }}>Order desk</button>
+          <button className={section === 'orders' && clientMode === 'support' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('support'); setActiveTicket(null); setFormError('') }}>Ticket</button>
+          <button className={section === 'employees' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('employees'); setLoginError('') }}>Employees</button>
+        </nav>
+        <div className="header-right">
+          <span className="support-line">Need help? <strong>+91 7718953563</strong></span>
+          {employee ? (
+            <button className="account-button" onClick={signOut}><span className="avatar">{employee.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</span><span>{employee.name} <small>Sign out</small></span></button>
+          ) : (
+            <button className="login-shortcut" onClick={() => setSection('employees')}>Employee login <span aria-hidden="true">↗</span></button>
+          )}
+        </div>
+      </header>
+      <main>
+        {loading && <p className="loading-message">Connecting to S.S. Technologies services…</p>}
+        {!loading && section === 'orders' && clientMode === 'order' && renderClientOrder()}
+        {!loading && section === 'orders' && clientMode === 'support' && renderSupport()}
+        {!loading && section === 'orders' && clientMode === 'enquiry' && renderEnquiry()}
+        {!loading && section === 'employees' && renderEmployeeDashboard()}
+      </main>
+      {editing && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEditing(null) }}>
+          <form className="edit-modal" onSubmit={saveEdit}>
+            <button className="modal-close" type="button" aria-label="Close" onClick={() => setEditing(null)}>×</button>
+            <p className="eyebrow">UPDATE RECORD</p>
+            <h2>{editing.isNew ? `Add ${editing.type.slice(0, -1)}` : editing.data.subject || editing.data.name || editing.data.id}</h2>
+            {editing.type === 'tickets' && <>
+              <div className="ticket-description"><strong>{editing.data.category} · {editing.data.customerName}</strong><p>{editing.data.description}</p>{editing.data.attachmentName && <a href={`/api/management/tickets/${encodeURIComponent(editing.key)}/attachment`}>Download {editing.data.attachmentName}</a>}</div>
+              <label className="field-label">Ticket status<select value={editing.data.status} onChange={(event) => setEditField('status', event.target.value)}>{['Open', 'In Progress', 'Pending', 'Resolved', 'Closed'].map((status) => <option key={status}>{status}</option>)}</select></label>
+              <label className="field-label">Assigned employee<input value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)} placeholder="Employee email" /></label>
+              <label className="field-label">Resolution notes<textarea rows="3" value={editing.data.resolutionNotes || ''} onChange={(event) => setEditField('resolutionNotes', event.target.value)} /></label>
+              <label className="field-label">Employee response<textarea rows="3" value={editing.data.response || ''} onChange={(event) => setEditField('response', event.target.value)} placeholder="Add an update to the ticket history" /></label>
+              {ticketHistory.length > 0 && <div className="ticket-history"><strong>Ticket history</strong>{ticketHistory.map((entry, index) => <p key={`${entry.createdAt}-${index}`}><span>{entry.status} · {entry.employeeEmail}</span><small>{entry.response}</small></p>)}</div>}
+            </>}
+            {editing.type === 'orders' && <>
+              <label className="field-label">Order status<select value={editing.data.status} onChange={(event) => setEditField('status', event.target.value)}>{['NEW', 'PROCESSING', 'SHIPPED', 'COMPLETED', 'CANCELLED'].map((status) => <option key={status}>{status}</option>)}</select></label>
+              <label className="field-label">Assigned employee<input value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)} /></label>
+              <label className="field-label">Tracking ID<input value={editing.data.trackingId || ''} onChange={(event) => setEditField('trackingId', event.target.value)} /></label>
+            </>}
+            {editing.type === 'enquiries' && <>
+              <div className="ticket-description"><strong>{editing.data.customerName} · {editing.data.category}</strong><p>{editing.data.description}</p></div>
+              <label className="field-label">Enquiry status<select value={editing.data.status} onChange={(event) => setEditField('status', event.target.value)}>{['New', 'In Progress', 'Responded', 'Closed'].map((status) => <option key={status}>{status}</option>)}</select></label>
+              <label className="field-label">Employee remarks<textarea rows="4" value={editing.data.employeeRemarks || ''} onChange={(event) => setEditField('employeeRemarks', event.target.value)} /></label>
+            </>}
+            {editing.type === 'products' && <>
+              <label className="field-label">Product name<input required value={editing.data.name || ''} onChange={(event) => setEditField('name', event.target.value)} /></label>
+              <div className="field-grid">
+                <label className="field-label">Brand<input required value={editing.data.brand || ''} onChange={(event) => setEditField('brand', event.target.value)} /></label>
+                <label className="field-label">Model<input value={editing.data.model || ''} onChange={(event) => setEditField('model', event.target.value)} /></label>
+                <label className="field-label">Item code / SKU<input required value={editing.data.sku || ''} onChange={(event) => setEditField('sku', event.target.value)} /></label>
+                <label className="field-label">Price<input type="number" min="0" step="0.01" required value={editing.data.price ?? ''} onChange={(event) => setEditField('price', event.target.value)} /></label>
+                <label className="field-label">Default discount<input type="number" min="0" step="0.01" value={editing.data.defaultDiscount ?? 0} onChange={(event) => setEditField('defaultDiscount', event.target.value)} /></label>
+                <label className="field-label">Tax percentage<input type="number" min="0" step="0.01" required value={editing.data.taxRate ?? ''} onChange={(event) => setEditField('taxRate', event.target.value)} /></label>
+                <label className="field-label">Quantity on hand<input type="number" min="0" step="1" required value={editing.data.quantityOnHand ?? 0} onChange={(event) => setEditField('quantityOnHand', event.target.value)} /></label>
+                <label className="field-label">Warranty period<input value={editing.data.warrantyPeriod || ''} onChange={(event) => setEditField('warrantyPeriod', event.target.value)} /></label>
+              </div>
+              <label className="field-label">Description<textarea rows="3" value={editing.data.description || ''} onChange={(event) => setEditField('description', event.target.value)} /></label>
+              <label className="field-label">Availability<select value={editing.data.availabilityStatus || 'Available'} onChange={(event) => setEditField('availabilityStatus', event.target.value)}>{['Available', 'Unavailable', 'Discontinued'].map((status) => <option key={status}>{status}</option>)}</select></label>
+            </>}
+            {editing.type === 'services' && <>
+              <label className="field-label">Service name<input required value={editing.data.name || ''} onChange={(event) => setEditField('name', event.target.value)} /></label>
+              <label className="field-label">Category<input required value={editing.data.category || ''} onChange={(event) => setEditField('category', event.target.value)} /></label>
+              <label className="field-label">Description<textarea rows="3" value={editing.data.description || ''} onChange={(event) => setEditField('description', event.target.value)} /></label>
+              <label className="field-label">Price (optional)<input type="number" min="0" step="0.01" value={editing.data.price ?? ''} onChange={(event) => setEditField('price', event.target.value)} /></label>
+              <label className="field-label">Status<select value={editing.data.status || 'Active'} onChange={(event) => setEditField('status', event.target.value)}><option>Active</option><option>Inactive</option></select></label>
+            </>}
+            {editError && <p className="form-error" role="alert">{editError}</p>}
+            <div className="modal-actions"><button className="button button-secondary" type="button" onClick={() => setEditing(null)}>Cancel</button><button className="button button-primary" type="submit">Save changes</button></div>
+          </form>
+        </div>
+      )}
+      <footer className="site-footer"><div className="footer-brand"><span className="brand-mark">S</span><strong>S S Technologies<span> </span></strong></div><span>Thoughtful technology. Dependable people.</span><span>© {new Date().getFullYear()} S S Technologies</span></footer>
+    </div>
+  )
+}
+
+export default App
