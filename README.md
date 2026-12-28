@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # S.S. Technologies customer portal
 
 The customer-facing React/Vite portal and the employee API run from this project. Products, services, customer details, orders, enquiries, tickets, ticket history, and login sessions are stored in separate SQLite tables. Customer pages can submit quote requests, pre-sales enquiries, and technical support tickets; only authenticated employees can access management records.
@@ -61,3 +62,6 @@ The Node server serves the built site and API. Keep the `data/` directory on per
 Previous versions stored orders, quotations, and tickets in browser `localStorage`; the new app does not expose or use those records as a public lookup. To move records from an existing browser into SQLite, sign in as an Admin in that same browser and use **Import saved browser records** in the dashboard. Imports are deduplicated by record ID. Repeat for each browser that contains legacy records. Employee management APIs and ticket attachments require an authenticated local employee account.
 
 Products and services are initialized in SQLite from the portal's starter catalog on first database creation. Afterward, Admins can maintain them from the dashboard; customer-facing lists are loaded from the database.
+=======
+# SSTech
+>>>>>>> d42846c6376463a4c92f5e16391345742f801cda
