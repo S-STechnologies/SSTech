@@ -33,6 +33,8 @@ db.exec(`
     name TEXT NOT NULL,
     email TEXT NOT NULL COLLATE NOCASE UNIQUE,
     role TEXT NOT NULL CHECK (role IN ('Admin', 'Employee')),
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
@@ -149,15 +151,38 @@ db.exec(`
     expires_at INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS employee_password_setup_tokens (
+    token_hash TEXT PRIMARY KEY,
+    employee_email TEXT NOT NULL COLLATE NOCASE
+      REFERENCES employees(email) ON UPDATE CASCADE ON DELETE CASCADE,
+    purpose TEXT NOT NULL CHECK (purpose IN ('invite', 'reset')),
+    expires_at INTEGER NOT NULL,
+    created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    name TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
   CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
   CREATE INDEX IF NOT EXISTS idx_tickets_customer ON tickets(customer_id);
   CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
   CREATE INDEX IF NOT EXISTS idx_enquiries_status ON enquiries(status);
   CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
   CREATE INDEX IF NOT EXISTS idx_ticket_history_ticket ON ticket_history(ticket_id);
+  CREATE INDEX IF NOT EXISTS idx_employee_setup_email
+    ON employee_password_setup_tokens(employee_email);
 `)
 
 const employeeColumns = db.prepare('PRAGMA table_info(employees)').all()
+if (!employeeColumns.some((column) => column.name === 'is_active')) {
+  db.exec('ALTER TABLE employees ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))')
+}
+if (!employeeColumns.some((column) => column.name === 'created_by_admin_id')) {
+  db.exec('ALTER TABLE employees ADD COLUMN created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL')
+}
 if (
   employeeColumns.some((column) => column.name === 'oidc_subject') &&
   !employeeColumns.some((column) => column.name === 'auth_subject')
@@ -192,19 +217,21 @@ const insertProduct = db.prepare(`
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `)
 
-for (const product of STARTER_PRODUCTS) {
-  insertProduct.run(
-    product.code,
-    product.name,
-    product.brand,
-    product.name.replace(`${product.brand} `, ''),
-    product.code,
-    '',
-    product.unitPrice,
-    product.defaultDiscount,
-    product.taxRate,
-    `${product.warrantyYears} years`,
-  )
+if (!db.prepare('SELECT 1 FROM products LIMIT 1').get()) {
+  for (const product of STARTER_PRODUCTS) {
+    insertProduct.run(
+      product.code,
+      product.name,
+      product.brand,
+      product.name.replace(`${product.brand} `, ''),
+      product.code,
+      '',
+      product.unitPrice,
+      product.defaultDiscount,
+      product.taxRate,
+      `${product.warrantyYears} years`,
+    )
+  }
 }
 
 const insertService = db.prepare(`
@@ -212,6 +239,8 @@ const insertService = db.prepare(`
   VALUES (?, ?, ?)
 `)
 
-for (const [index, service] of STARTER_SERVICES.entries()) {
-  insertService.run(`SST-SVC-${index + 1}`, service, service.split(' ')[0])
+if (!db.prepare('SELECT 1 FROM services LIMIT 1').get()) {
+  for (const [index, service] of STARTER_SERVICES.entries()) {
+    insertService.run(`SST-SVC-${index + 1}`, service, service.split(' ')[0])
+  }
 }

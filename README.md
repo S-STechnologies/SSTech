@@ -18,7 +18,7 @@ The API listens on port 3001 and Vite on port 5173. The Vite server forwards `/a
 
 ## Local employee accounts
 
-Copy `.employee-accounts.example.json` to `.employee-accounts.json` in the project root and add employee accounts to the private file. `.employee-accounts.json` is excluded from Git; never remove that ignore rule or commit the file. Each employee needs a unique email. Development passwords must be at least 6 characters; production passwords must be at least 12 characters. Every configured password must meet the production minimum before starting with `NODE_ENV=production`. Supported roles are `Admin` and `Employee`.
+The SQLite database is the source of truth for employee accounts and password hashes. On the first startup after this migration, the server imports available credentials from `.employee-accounts.json` only when an account has no stored credential. Existing salted hashes and accounts are preserved; the account file is not reapplied on later startups. `.employee-accounts.json` is excluded from Git and is plaintext on disk, so protect it and never commit or share it.
 
 ```json
 [
@@ -37,7 +37,13 @@ Copy `.employee-accounts.example.json` to `.employee-accounts.json` in the proje
 ]
 ```
 
-Each account needs a name, email, password, and a role of `Admin` or `Employee`. The server hashes passwords with scrypt and stores salted hashes in SQLite; plaintext passwords are only read by the server at startup and are never sent to the browser. This ignored local file is not encrypted, so protect access to the computer and do not commit or share the file. Add an initial Admin by adding an object with `"role": "Admin"`; reset a password by editing that account's `"password"` value. Restart the API after any account change. There is no public sign-up or password-reset endpoint.
+The initial account migration adds the requested 8 Admin and 4 Employee accounts. Existing credentials are retained where available. Accounts without an existing password are created inactive until an Admin issues a setup link; no passwords are generated or assumed.
+
+## Employee Management
+
+Sign in as an Admin and select **User Management**. Admins can view all accounts, add Admins or Employees, edit names and email addresses, change roles, activate or deactivate accounts, and issue password setup/reset links. New accounts are stored in SQLite immediately and appear after existing rows in the table. Passwords are set through a random, one-use link that expires in 24 hours; the link is shown to the Admin and must be shared securely with the employee. The app does not send email automatically. New passwords must be at least 12 characters.
+
+Employees can view their own name, email, and role in the Employee Portal. The backend enforces Admin-only account management; deactivated accounts cannot sign in or keep using an existing session. The database uses `employees` for account identity, status, role and creator; `employee_credentials` stores salted scrypt password hashes; `employee_password_setup_tokens` stores one-use token hashes and expiry; and `schema_migrations` tracks idempotent imports. The default database file is `data/portal.sqlite`.
 
 ## Branding and theme
 
@@ -64,7 +70,7 @@ Customer submissions are quote requests and do not reserve stock. Stock is deduc
 
 ## Production
 
-Set `NODE_ENV=production`, configure a strong `SESSION_SECRET`, set `APP_ORIGIN` to the HTTPS deployment origin, and provide `.employee-accounts.json` with at least one local Admin account on the server. Build and start with:
+Set `NODE_ENV=production`, configure a strong `SESSION_SECRET`, set `APP_ORIGIN` to the HTTPS deployment origin, and ensure the persistent SQLite database has at least one active Admin. For a new database, provide a private `.employee-accounts.json` bootstrap file with an existing Admin credential before the first production startup. Build and start with:
 
 ```text
 npm run build
@@ -77,4 +83,4 @@ The Node server serves the built site and API. Keep the `data/` directory on per
 
 Previous versions stored orders, quotations, and tickets in browser `localStorage`; the new app does not expose or use those records as a public lookup. To move records from an existing browser into SQLite, sign in as an Admin in that same browser and use **Import saved browser records** in the dashboard. Imports are deduplicated by record ID. Repeat for each browser that contains legacy records. Employee management APIs and ticket attachments require an authenticated local employee account.
 
-Products and services are initialized in SQLite from the portal's starter catalog on first database creation. Afterward, Admins can maintain them from the dashboard; customer-facing lists are loaded from the database.
+Products and services are initialized in SQLite from the portal's starter catalog only when their respective tables are empty. Existing catalog entries are not overwritten or re-added if removed. Admins can maintain them from the dashboard; customer-facing lists are loaded from the database.

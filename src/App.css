@@ -196,6 +196,20 @@ td small { margin-top: 5px; color: #929da2; font-size: 9px; }
 .dashboard-actions { align-items: center; padding: 12px 23px; }
 .dashboard-actions .button { min-height: 34px; }
 .dashboard-actions .button:disabled { display: none; }
+.account-create-panel { margin-bottom: 18px; padding: 22px; }
+.account-create-panel h2 { margin: 0 0 16px; color: var(--ink); font-size: 17px; }
+.account-create-form { display: grid; grid-template-columns: 1fr 1.4fr .7fr auto; align-items: end; gap: 13px; }
+.account-create-form .field-label { margin: 0; }
+.account-create-form .button { min-height: 39px; white-space: nowrap; }
+.account-create-panel .security-note { margin-bottom: 0; }
+.user-management-panel { overflow: hidden; }
+.user-management-panel td:first-child small { max-width: 145px; overflow-wrap: anywhere; white-space: normal; }
+.user-management-panel td input, .user-management-panel td select { min-width: 125px; min-height: 34px; padding: 6px 8px; border: 1px solid var(--color-border); border-radius: 5px; background: var(--color-card-background); color: var(--color-text); }
+.user-management-panel td:first-child { min-width: 145px; }
+.user-management-panel .account-actions { min-width: 185px; }
+.setup-link-field { margin: 12px 0; padding: 13px; border: 1px solid var(--color-border); border-radius: 7px; background: var(--color-card-background); }
+.setup-page { grid-template-columns: 1fr; min-height: 420px; }
+.setup-panel { width: min(520px, 100%); margin: auto; }
 .ticket-history { max-height: 180px; overflow-y: auto; margin-top: 8px; padding: 13px; border: 1px solid #e6edef; border-radius: 7px; background: #fafcfc; color: #344650; font-size: 11px; }
 .ticket-history > strong { display: block; margin-bottom: 10px; }
 .ticket-history p { margin: 0; padding: 9px 0; border-top: 1px solid #e9edef; }
@@ -256,14 +270,15 @@ td small { margin-top: 5px; color: #929da2; font-size: 9px; }
   .login-panel { padding: 36px 30px; }
   .queue-tabs { gap: 14px; }
   .metric-grid { grid-template-columns: repeat(3, 1fr); }
+  .account-create-form { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 680px) {
   body { min-width: 320px; }
-  .topbar { height: 67px; gap: 6px; padding: 0 16px; }
+  .topbar { height: auto; min-height: 67px; flex-wrap: wrap; gap: 4px 8px; padding: 8px 16px; }
   .brand { gap: 7px; font-size: 12px; }
   .company-logo { width: 42px; height: 26px; }
   .brand small { display: none; }
-  .main-nav { gap: 3px; }
+  .main-nav { order: 3; flex: 1 0 100%; min-width: 0; max-width: 100%; justify-content: space-between; gap: 6px; overflow-x: auto; }
   .nav-link { font-size: 8px; letter-spacing: 0; }
   .header-right { gap: 0; }
   .login-shortcut { display: none; }
@@ -280,6 +295,8 @@ td small { margin-top: 5px; color: #929da2; font-size: 9px; }
   .order-form { padding: 21px 17px; }
   .support-form { padding: 20px 17px; }
   .metric-grid { grid-template-columns: 1fr 1fr; }
+  .account-create-form { grid-template-columns: 1fr; }
+  .account-create-panel { padding: 18px 15px; }
   .queue-header { align-items: flex-start; gap: 12px; flex-direction: column; }
   .queue-search, .queue-search input { width: 100%; }
   .support-page-heading h1, .support-confirmation h1 { font-size: 29px; }

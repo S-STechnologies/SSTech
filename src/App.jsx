@@ -55,6 +55,9 @@ function App() {
   const [section, setSection] = useState('orders')
   const [clientMode, setClientMode] = useState('order')
   const [employee, setEmployee] = useState(null)
+  const [setupToken, setSetupToken] = useState(
+    () => new URLSearchParams(window.location.search).get('setup') || '',
+  )
   const [products, setProducts] = useState([])
   const [services, setServices] = useState([])
   const [cart, setCart] = useState([])
@@ -72,6 +75,14 @@ function App() {
   const [importMessage, setImportMessage] = useState('')
   const [loginError, setLoginError] = useState('')
   const [editError, setEditError] = useState('')
+  const [managementUsers, setManagementUsers] = useState([])
+  const [managementLoading, setManagementLoading] = useState(true)
+  const [managementError, setManagementError] = useState('')
+  const [managementMessage, setManagementMessage] = useState('')
+  const [managementDraft, setManagementDraft] = useState(null)
+  const [managementLink, setManagementLink] = useState('')
+  const [newUser, setNewUser] = useState({ name: '', email: '', role: 'Employee' })
+  const [setupError, setSetupError] = useState('')
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
@@ -114,6 +125,26 @@ function App() {
       cancelled = true
     }
   }, [employee, queue, search])
+
+  useEffect(() => {
+    if (!employee || employee.role !== 'Admin' || section !== 'user-management') return
+    let cancelled = false
+    api('/management/employees')
+      .then((users) => {
+        if (cancelled) return
+        setManagementUsers(users)
+        setManagementError('')
+      })
+      .catch((error) => {
+        if (!cancelled) setManagementError(error.message)
+      })
+      .finally(() => {
+        if (!cancelled) setManagementLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [employee, section])
 
   const orderSummary = useMemo(
     () =>
@@ -309,6 +340,105 @@ function App() {
       setSection('employees')
     } catch (error) {
       setLoginError(error.message)
+    }
+  }
+
+  async function refreshManagementUsers() {
+    const users = await api('/management/employees')
+    setManagementUsers(users)
+  }
+
+  async function createManagedEmployee(event) {
+    event.preventDefault()
+    setManagementError('')
+    setManagementMessage('')
+    setManagementLink('')
+    try {
+      const result = await api('/management/employees', {
+        method: 'POST',
+        body: JSON.stringify(newUser),
+      })
+      await refreshManagementUsers()
+      setNewUser({ name: '', email: '', role: 'Employee' })
+      setManagementLink(result.setupUrl)
+      setManagementMessage('Account created. Share this one-time setup link securely; it expires in 24 hours.')
+    } catch (error) {
+      setManagementError(error.message)
+    }
+  }
+
+  async function saveManagedEmployee(id) {
+    if (!managementDraft || managementDraft.id !== id) return
+    setManagementError('')
+    setManagementMessage('')
+    setManagementLink('')
+    try {
+      const updated = await api(`/management/employees/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: managementDraft.name,
+          email: managementDraft.email,
+          role: managementDraft.role,
+          isActive: managementDraft.isActive,
+        }),
+      })
+      setManagementDraft(null)
+      await refreshManagementUsers()
+      if (employee.id === id) {
+        if (updated.isActive) {
+          setEmployee({ id: updated.id, name: updated.name, email: updated.email, role: updated.role })
+          if (updated.role !== 'Admin') setSection('employees')
+        } else {
+          setEmployee(null)
+          setSection('orders')
+        }
+      }
+      setManagementMessage('Employee account updated.')
+    } catch (error) {
+      setManagementError(error.message)
+    }
+  }
+
+  async function createManagementSetupLink(id) {
+    setManagementError('')
+    setManagementMessage('')
+    setManagementLink('')
+    try {
+      const result = await api(
+        `/management/employees/${encodeURIComponent(id)}/password-reset`,
+        { method: 'POST', body: JSON.stringify({}) },
+      )
+      setManagementLink(result.setupUrl)
+      setManagementMessage('One-time password setup link created. Share it securely; it expires in 24 hours.')
+    } catch (error) {
+      setManagementError(error.message)
+    }
+  }
+
+  async function submitPasswordSetup(event) {
+    event.preventDefault()
+    setSetupError('')
+    const form = new FormData(event.currentTarget)
+    const password = String(form.get('password'))
+    if (password !== String(form.get('confirmPassword'))) {
+      setSetupError('The passwords do not match.')
+      return
+    }
+    try {
+      const result = await api('/auth/password-setup', {
+        method: 'POST',
+        body: JSON.stringify({ token: setupToken, password }),
+      })
+      window.history.replaceState({}, '', window.location.pathname)
+      setSetupToken('')
+      if (result.employee) {
+        setEmployee(result.employee)
+        setSection('employees')
+      } else if (result.accountInactive) {
+        setLoginError('Password updated. An administrator must activate this account before sign-in.')
+      }
+    } catch (error) {
+      setSetupError(error.message)
     }
   }
 
@@ -746,7 +876,7 @@ function App() {
     return (
       <section className="employee-page">
         <div className="employee-heading">
-          <div><p className="eyebrow">S S Technologies · OPERATIONS</p><h1>Welcome, {employee.name.split(' ')[0]}.</h1><p>Manage customer requests and company records.</p></div>
+          <div><p className="eyebrow">S S Technologies · OPERATIONS</p><h1>Welcome, {employee.name.split(' ')[0]}.</h1><p>{employee.email} · {employee.role}</p></div>
           <span className="date-chip">{employee.role}</span>
         </div>
         <div className="metric-grid">
@@ -810,6 +940,83 @@ function App() {
     )
   }
 
+  function renderPasswordSetup() {
+    return (
+      <section className="login-page setup-page">
+        <div className="login-panel setup-panel">
+          <p className="eyebrow">SECURE ACCOUNT SETUP</p>
+          <h1>Set your password.</h1>
+          <p className="login-subtitle">Choose a password with at least 12 characters. This one-time link expires after 24 hours.</p>
+          <form onSubmit={submitPasswordSetup}>
+            <label className="field-label">New password<input type="password" name="password" autoComplete="new-password" minLength="12" maxLength="256" required /></label>
+            <label className="field-label">Confirm password<input type="password" name="confirmPassword" autoComplete="new-password" minLength="12" maxLength="256" required /></label>
+            {setupError && <p className="form-error" role="alert">{setupError}</p>}
+            <button className="button button-primary login-button" type="submit">Save password</button>
+          </form>
+        </div>
+      </section>
+    )
+  }
+
+  function renderEmployeeManagement() {
+    if (employee?.role !== 'Admin') return null
+    return (
+      <section className="employee-page user-management-page">
+        <div className="employee-heading">
+          <div><p className="eyebrow">ADMINISTRATION</p><h1>Employee Management</h1><p>Manage account access, roles, and password setup.</p></div>
+          <span className="date-chip">{managementUsers.length} accounts</span>
+        </div>
+        <section className="panel account-create-panel">
+          <h2>Add an account</h2>
+          <form className="account-create-form" onSubmit={createManagedEmployee}>
+            <label className="field-label">Name<input value={newUser.name} onChange={(event) => setNewUser({ ...newUser, name: event.target.value })} maxLength="120" required /></label>
+            <label className="field-label">Email<input type="email" value={newUser.email} onChange={(event) => setNewUser({ ...newUser, email: event.target.value })} maxLength="254" required /></label>
+            <label className="field-label">Role<select value={newUser.role} onChange={(event) => setNewUser({ ...newUser, role: event.target.value })}><option>Employee</option><option>Admin</option></select></label>
+            <button className="button button-primary" type="submit">Create account</button>
+          </form>
+          <p className="security-note">The user chooses their own password using a one-time setup link. No password is generated or displayed here.</p>
+        </section>
+        {managementError && <p className="form-error dashboard-error" role="alert">{managementError}</p>}
+        {managementMessage && <p className="import-message" role="status">{managementMessage}</p>}
+        {managementLink && <label className="field-label setup-link-field">One-time setup link<input readOnly value={managementLink} onFocus={(event) => event.target.select()} /></label>}
+        <section className="panel user-management-panel">
+          {managementLoading ? <p className="loading-message">Loading employee accounts…</p> : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>User ID</th><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Created</th><th>Actions</th></tr></thead>
+                <tbody>
+                  {managementUsers.map((user) => {
+                    const draft = managementDraft?.id === user.id ? managementDraft : null
+                    return (
+                      <tr key={user.id}>
+                        <td><small>{user.id}</small></td>
+                        <td>{draft ? <input aria-label={`Name for ${user.email}`} value={draft.name} onChange={(event) => setManagementDraft({ ...draft, name: event.target.value })} maxLength="120" /> : user.name}</td>
+                        <td>{draft ? <input aria-label={`Email for ${user.name}`} type="email" value={draft.email} onChange={(event) => setManagementDraft({ ...draft, email: event.target.value })} maxLength="254" /> : user.email}</td>
+                        <td>{draft ? <select aria-label={`Role for ${user.email}`} value={draft.role} onChange={(event) => setManagementDraft({ ...draft, role: event.target.value })}><option>Employee</option><option>Admin</option></select> : user.role}</td>
+                        <td>{draft ? <select aria-label={`Status for ${user.email}`} value={draft.isActive ? 'active' : 'inactive'} onChange={(event) => setManagementDraft({ ...draft, isActive: event.target.value === 'active' })}><option value="active">Active</option><option value="inactive">Inactive</option></select> : user.isActive ? 'Active' : user.hasPassword ? 'Inactive' : 'Setup pending'}</td>
+                        <td>{new Date(`${user.createdAt.replace(' ', 'T')}Z`).toLocaleDateString()}</td>
+                        <td className="account-actions">
+                          {draft ? <>
+                            <button className="table-action" onClick={() => saveManagedEmployee(user.id)}>Save</button>
+                            <button className="table-action" onClick={() => setManagementDraft(null)}>Cancel</button>
+                          </> : <>
+                            <button className="table-action" onClick={() => setManagementDraft({ id: user.id, name: user.name, email: user.email, role: user.role, isActive: Boolean(user.isActive) })}>Edit</button>
+                            <button className="table-action" onClick={() => createManagementSetupLink(user.id)}>{user.hasPassword ? 'Reset password' : 'Setup link'}</button>
+                          </>}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+              {!managementUsers.length && !managementLoading && <p className="empty-table">No employee accounts found.</p>}
+            </div>
+          )}
+        </section>
+      </section>
+    )
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -821,6 +1028,7 @@ function App() {
           <button className={section === 'orders' && clientMode === 'order' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('order'); setFormError('') }}>Order desk</button>
           <button className={section === 'orders' && clientMode === 'support' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('support'); setActiveTicket(null); setFormError('') }}>Ticket</button>
           <button className={section === 'employees' ? 'nav-link active' : 'nav-link'} onClick={() => setSection('employees')}>Employees</button>
+          {employee?.role === 'Admin' && <button className={section === 'user-management' ? 'nav-link active' : 'nav-link'} onClick={() => { setManagementLoading(true); setSection('user-management') }}>User Management</button>}
         </nav>
         <div className="header-right">
           <span className="support-line">Need help? <strong>+91 7718953563</strong></span>
@@ -833,10 +1041,12 @@ function App() {
       </header>
       <main>
         {loading && <p className="loading-message">Connecting to S.S. Technologies services…</p>}
-        {!loading && section === 'orders' && clientMode === 'order' && renderClientOrder()}
-        {!loading && section === 'orders' && clientMode === 'support' && renderSupport()}
-        {!loading && section === 'orders' && clientMode === 'enquiry' && renderEnquiry()}
-        {!loading && section === 'employees' && renderEmployeeDashboard()}
+        {!loading && setupToken && renderPasswordSetup()}
+        {!loading && !setupToken && section === 'orders' && clientMode === 'order' && renderClientOrder()}
+        {!loading && !setupToken && section === 'orders' && clientMode === 'support' && renderSupport()}
+        {!loading && !setupToken && section === 'orders' && clientMode === 'enquiry' && renderEnquiry()}
+        {!loading && !setupToken && section === 'employees' && renderEmployeeDashboard()}
+        {!loading && !setupToken && section === 'user-management' && renderEmployeeManagement()}
       </main>
       {editing && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setEditing(null) }}>

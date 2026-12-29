@@ -7,6 +7,12 @@ import express from 'express'
 import session from 'express-session'
 import multer from 'multer'
 import { db } from './db.js'
+import {
+  createPasswordSetupToken,
+  hashEmployeePassword,
+  hashPasswordSetupToken,
+  seedEmployeeAccounts,
+} from './employeeAccounts.js'
 
 const app = express()
 const port = Number(process.env.PORT || 3001)
@@ -83,9 +89,8 @@ function readLocalEmployeeAccounts() {
     if (!name || name.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       throw new Error(`Local employee account ${index + 1} needs a valid name and email.`)
     }
-    const minimumPasswordLength = process.env.NODE_ENV === 'production' ? 12 : 6
-    if (password.length < minimumPasswordLength || password.length > 256) {
-      throw new Error(`Local employee account ${email} needs a password between ${minimumPasswordLength} and 256 characters.`)
+    if (password.length < 6 || password.length > 256) {
+      throw new Error(`Local employee account ${email} needs a password between 6 and 256 characters.`)
     }
     if (!role) {
       throw new Error(`Local employee account ${email} needs role "Admin" or "Employee".`)
@@ -103,68 +108,18 @@ const localEmployeeAccounts = readLocalEmployeeAccounts()
 if (!sessionSecret || sessionSecret.length < 32) {
   throw new Error('Set SESSION_SECRET to at least 32 characters before starting the server.')
 }
+if (process.env.NODE_ENV === 'production') app.set('trust proxy', 1)
+
+seedEmployeeAccounts(db, localEmployeeAccounts)
+
 if (
   process.env.NODE_ENV === 'production' &&
   (!appOrigin.startsWith('https://') ||
-    localEmployeeAccounts.length === 0 ||
-    !localEmployeeAccounts.some((account) => account.role === 'Admin'))
+    !db.prepare("SELECT 1 FROM employees WHERE role = 'Admin' AND is_active = 1 LIMIT 1").get())
 ) {
   throw new Error(
-    'Production requires an HTTPS APP_ORIGIN and at least one configured local administrator account.',
+    'Production requires an HTTPS APP_ORIGIN and at least one active administrator account.',
   )
-}
-if (process.env.NODE_ENV === 'production') app.set('trust proxy', 1)
-
-const insertLocalEmployee = db.prepare(`
-  INSERT INTO employees (id, auth_subject, name, email, role)
-  VALUES (?, ?, ?, ?, ?)
-  ON CONFLICT(email) DO UPDATE SET
-    id = excluded.id,
-    auth_subject = excluded.auth_subject,
-    name = excluded.name,
-    role = excluded.role,
-    updated_at = CURRENT_TIMESTAMP
-`)
-const upsertLocalCredential = db.prepare(`
-  INSERT INTO employee_credentials (employee_email, password_salt, password_hash)
-  VALUES (?, ?, ?)
-  ON CONFLICT(employee_email) DO UPDATE SET
-    password_salt = excluded.password_salt,
-    password_hash = excluded.password_hash,
-    updated_at = CURRENT_TIMESTAMP
-`)
-db.exec('BEGIN IMMEDIATE')
-try {
-  const configuredEmails = new Set(localEmployeeAccounts.map((account) => account.email))
-  const localCredentials = db.prepare(`
-    SELECT e.email
-    FROM employees e
-    JOIN employee_credentials c ON c.employee_email = e.email
-    WHERE e.auth_subject LIKE 'local:%'
-  `).all()
-  const removeCredential = db.prepare(
-    'DELETE FROM employee_credentials WHERE employee_email = ?',
-  )
-  for (const employee of localCredentials) {
-    if (!configuredEmails.has(employee.email)) removeCredential.run(employee.email)
-  }
-  for (const account of localEmployeeAccounts) {
-    const localSubject = `local:${account.email}`
-    insertLocalEmployee.run(
-      localSubject,
-      localSubject,
-      account.name,
-      account.email,
-      account.role,
-    )
-    const salt = randomBytes(16)
-    const passwordHash = scryptSync(account.password, salt, 64)
-    upsertLocalCredential.run(account.email, salt.toString('hex'), passwordHash.toString('hex'))
-  }
-  db.exec('COMMIT')
-} catch (error) {
-  db.exec('ROLLBACK')
-  throw error
 }
 
 db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now())
@@ -278,7 +233,7 @@ function employeeAssignment(value) {
   const employee = db.prepare(`
     SELECT e.email FROM employees e
     JOIN employee_credentials c ON c.employee_email = e.email
-    WHERE e.email = ?
+    WHERE e.email = ? AND e.is_active = 1
   `).get(email)
   if (!employee) {
     throw Object.assign(
@@ -299,7 +254,7 @@ function activeEmployee(employee) {
     SELECT e.id, e.name, e.email, e.role
     FROM employees e
     JOIN employee_credentials c ON c.employee_email = e.email
-    WHERE e.email = ? AND e.id = ?
+    WHERE e.email = ? AND e.id = ? AND e.is_active = 1
   `).get(email, id) || null
 }
 
@@ -314,7 +269,13 @@ function requireEmployee(request, response, next) {
 }
 
 function requireAdmin(request, response, next) {
-  if (request.session.employee?.role !== 'Admin') {
+  const employee = activeEmployee(request.session.employee)
+  if (!employee) {
+    response.status(401).json({ error: 'Employee sign-in is required.' })
+    return
+  }
+  request.session.employee = employee
+  if (employee.role !== 'Admin') {
     response.status(403).json({ error: 'Administrator access is required.' })
     return
   }
@@ -478,7 +439,13 @@ function adjustOrderStock(orderId, direction) {
 app.get('/api/health', (_request, response) => {
   response.json({
     status: 'ok',
-    localAuthConfigured: localEmployeeAccounts.length > 0,
+    localAuthConfigured: Boolean(
+      db.prepare(`
+        SELECT 1 FROM employee_credentials c
+        JOIN employees e ON e.email = c.employee_email
+        WHERE e.is_active = 1 LIMIT 1
+      `).get(),
+    ),
   })
 })
 
@@ -492,12 +459,6 @@ app.get('/api/auth/me', (request, response) => {
 
 app.post('/api/auth/login', requireSameOrigin, (request, response, next) => {
   try {
-    if (localEmployeeAccounts.length === 0) {
-      response.status(503).json({
-        error: 'Local employee accounts are not configured. Add at least one account to .employee-accounts.json and restart the server.',
-      })
-      return
-    }
     const email = typeof request.body?.email === 'string'
       ? request.body.email.trim().toLowerCase()
       : ''
@@ -514,7 +475,7 @@ app.post('/api/auth/login', requireSameOrigin, (request, response, next) => {
         c.password_hash AS passwordHash
       FROM employee_credentials c
       JOIN employees e ON e.email = c.employee_email
-      WHERE c.employee_email = ?
+      WHERE c.employee_email = ? AND e.is_active = 1
     `).get(email)
     const salt = account ? Buffer.from(account.passwordSalt, 'hex') : Buffer.alloc(16)
     const suppliedHash = scryptSync(password, salt, 64)
@@ -566,6 +527,97 @@ app.post('/api/auth/logout', requireSameOrigin, (request, response, next) => {
     })
     response.status(204).end()
   })
+})
+
+app.get('/api/auth/profile', requireEmployee, (request, response) => {
+  response.setHeader('Cache-Control', 'no-store')
+  response.json(
+    db.prepare(`
+      SELECT id, name, email, role, is_active AS isActive,
+        created_at AS createdAt
+      FROM employees WHERE id = ?
+    `).get(request.session.employee.id),
+  )
+})
+
+app.post('/api/auth/password-setup', requireSameOrigin, (request, response, next) => {
+  try {
+    const token = typeof request.body?.token === 'string' ? request.body.token : ''
+    const password = typeof request.body?.password === 'string' ? request.body.password : ''
+    if (token.length < 32 || token.length > 128) {
+      response.status(410).json({ error: 'This setup link is invalid or expired. Ask an administrator for a new link.' })
+      return
+    }
+    if (password.length < 12 || password.length > 256) {
+      response.status(400).json({ error: 'Password must be between 12 and 256 characters.' })
+      return
+    }
+
+    db.exec('BEGIN IMMEDIATE')
+    let setup
+    try {
+      setup = db.prepare(`
+        SELECT t.employee_email AS email, t.purpose,
+          e.id, e.name, e.role
+        FROM employee_password_setup_tokens t
+        JOIN employees e ON e.email = t.employee_email
+        WHERE t.token_hash = ? AND t.expires_at > ?
+      `).get(hashPasswordSetupToken(token), Date.now())
+      if (!setup) {
+        db.exec('ROLLBACK')
+        response.status(410).json({ error: 'This setup link is invalid or expired. Ask an administrator for a new link.' })
+        return
+      }
+
+      const { salt, hash } = hashEmployeePassword(password)
+      db.prepare(`
+        INSERT INTO employee_credentials
+          (employee_email, password_salt, password_hash)
+        VALUES (?, ?, ?)
+        ON CONFLICT(employee_email) DO UPDATE SET
+          password_salt = excluded.password_salt,
+          password_hash = excluded.password_hash,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(setup.email, salt, hash)
+      if (setup.purpose === 'invite') {
+        db.prepare(`
+          UPDATE employees SET is_active = 1, updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(setup.id)
+      }
+      db.prepare(
+        'DELETE FROM employee_password_setup_tokens WHERE employee_email = ?',
+      ).run(setup.email)
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+
+    const employee = activeEmployee(setup)
+    if (!employee) {
+      response.setHeader('Cache-Control', 'no-store')
+      response.json({ employee: null, accountInactive: true })
+      return
+    }
+    request.session.regenerate((error) => {
+      if (error) {
+        next(error)
+        return
+      }
+      request.session.employee = employee
+      request.session.save((saveError) => {
+        if (saveError) {
+          next(saveError)
+          return
+        }
+        response.setHeader('Cache-Control', 'no-store')
+        response.json({ employee })
+      })
+    })
+  } catch (error) {
+    next(error)
+  }
 })
 
 app.get('/api/products', (_request, response) => {
@@ -862,7 +914,7 @@ app.use('/api/management', requireEmployee, (request, response, next) => {
   next()
 })
 
-app.get('/api/management/summary', (_request, response) => {
+app.get('/api/management/summary', requireEmployee, (_request, response) => {
   const count = (query) => db.prepare(query).get().count
   response.json({
     totalOrders: count('SELECT COUNT(*) AS count FROM orders'),
@@ -873,7 +925,7 @@ app.get('/api/management/summary', (_request, response) => {
   })
 })
 
-app.post('/api/management/import-browser-data', requireAdmin, (request, response, next) => {
+app.post('/api/management/import-browser-data', requireAdmin, requireSameOrigin, (request, response, next) => {
   try {
     const legacy = request.body
     if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
@@ -1180,18 +1232,200 @@ const collectionQueries = {
   `,
 }
 
-app.get('/api/management/employees', requireAdmin, (_request, response) => {
+app.get('/api/management/employees', requireEmployee, requireAdmin, (_request, response) => {
   response.json(
     db.prepare(`
-      SELECT e.id, e.name, e.email, e.role
+      SELECT e.id, e.name, e.email, e.role, e.is_active = 1 AS isActive,
+        EXISTS (
+          SELECT 1 FROM employee_credentials c
+          WHERE c.employee_email = e.email
+        ) AS hasPassword,
+        e.created_at AS createdAt, e.created_by_admin_id AS createdByAdminId,
+        creator.name AS createdByName
       FROM employees e
-      JOIN employee_credentials c ON c.employee_email = e.email
-      ORDER BY e.name
+      LEFT JOIN employees creator ON creator.id = e.created_by_admin_id
+      ORDER BY e.created_at, e.rowid
     `).all(),
   )
 })
 
-app.get('/api/management/:collection', (request, response, next) => {
+app.post(
+  '/api/management/employees',
+  requireEmployee,
+  requireAdmin,
+  requireSameOrigin,
+  (request, response, next) => {
+    try {
+      const name = text(request.body?.name, 'Name', 120)
+      const email = emailAddress(request.body?.email)
+      const role = request.body?.role
+      if (role !== 'Admin' && role !== 'Employee') {
+        throw Object.assign(new Error('Choose Admin or Employee as the role.'), { status: 400 })
+      }
+      if (db.prepare('SELECT 1 FROM employees WHERE email = ?').get(email)) {
+        response.status(409).json({ error: 'An account already exists for that email address.' })
+        return
+      }
+
+      const id = randomUUID()
+      const authSubject = `local:${id}`
+      const adminId = request.session.employee.id
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        db.prepare(`
+          INSERT INTO employees
+            (id, auth_subject, name, email, role, is_active, created_by_admin_id)
+          VALUES (?, ?, ?, ?, ?, 0, ?)
+        `).run(id, authSubject, name, email, role, adminId)
+        const token = createPasswordSetupToken(db, email, adminId, 'invite')
+        db.exec('COMMIT')
+        response.status(201).json({
+          employee: db.prepare(`
+            SELECT id, name, email, role, is_active = 1 AS isActive,
+              0 AS hasPassword, created_at AS createdAt,
+              created_by_admin_id AS createdByAdminId
+            FROM employees WHERE id = ?
+          `).get(id),
+          setupUrl: `${appOrigin}/?setup=${encodeURIComponent(token)}`,
+        })
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
+    } catch (error) {
+      if (error.code?.includes('CONSTRAINT')) {
+        response.status(409).json({ error: 'An account already exists for that email address.' })
+        return
+      }
+      next(error)
+    }
+  },
+)
+
+app.patch(
+  '/api/management/employees/:id',
+  requireEmployee,
+  requireAdmin,
+  requireSameOrigin,
+  (request, response, next) => {
+    try {
+      const id = text(request.params.id, 'User ID', 80)
+      const name = text(request.body?.name, 'Name', 120)
+      const email = emailAddress(request.body?.email)
+      const role = request.body?.role
+      const isActive = request.body?.isActive
+      if (role !== 'Admin' && role !== 'Employee') {
+        throw Object.assign(new Error('Choose Admin or Employee as the role.'), { status: 400 })
+      }
+      if (typeof isActive !== 'boolean') {
+        throw Object.assign(new Error('Choose whether the account is active.'), { status: 400 })
+      }
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        const existing = db.prepare(`
+          SELECT id, email, role, is_active AS isActive FROM employees WHERE id = ?
+        `).get(id)
+        if (!existing) {
+          db.exec('ROLLBACK')
+          response.status(404).json({ error: 'Employee account was not found.' })
+          return
+        }
+        const retainsAdmin = role === 'Admin' && isActive
+        if (!retainsAdmin && existing.role === 'Admin' && existing.isActive === 1) {
+          const otherActiveAdmin = db.prepare(`
+            SELECT 1 FROM employees
+            WHERE role = 'Admin' AND is_active = 1 AND id <> ? LIMIT 1
+          `).get(id)
+          if (!otherActiveAdmin) {
+            db.exec('ROLLBACK')
+            response.status(409).json({ error: 'Keep at least one active administrator account.' })
+            return
+          }
+        }
+        db.prepare(`
+          UPDATE employees
+          SET name = ?, email = ?, role = ?, is_active = ?,
+            auth_subject = CASE WHEN auth_subject LIKE 'local:%'
+              THEN 'local:' || ? ELSE auth_subject END,
+            updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).run(name, email, role, isActive ? 1 : 0, email, id)
+        if (!isActive) {
+          db.prepare(
+            'DELETE FROM employee_password_setup_tokens WHERE employee_email = ?',
+          ).run(email)
+        }
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
+      response.json(
+        db.prepare(`
+          SELECT id, name, email, role, is_active = 1 AS isActive,
+            EXISTS (
+              SELECT 1 FROM employee_credentials c
+              WHERE c.employee_email = employees.email
+            ) AS hasPassword,
+            created_at AS createdAt, created_by_admin_id AS createdByAdminId
+          FROM employees WHERE id = ?
+        `).get(id),
+      )
+    } catch (error) {
+      if (error.code?.includes('CONSTRAINT')) {
+        response.status(409).json({ error: 'An account already exists for that email address.' })
+        return
+      }
+      next(error)
+    }
+  },
+)
+
+app.post(
+  '/api/management/employees/:id/password-reset',
+  requireEmployee,
+  requireAdmin,
+  requireSameOrigin,
+  (request, response, next) => {
+    try {
+      const id = text(request.params.id, 'User ID', 80)
+      const employee = db.prepare(`
+        SELECT e.email,
+          EXISTS (
+            SELECT 1 FROM employee_credentials c
+            WHERE c.employee_email = e.email
+          ) AS hasPassword
+        FROM employees e WHERE e.id = ?
+      `).get(id)
+      if (!employee) {
+        response.status(404).json({ error: 'Employee account was not found.' })
+        return
+      }
+      const purpose = employee.hasPassword ? 'reset' : 'invite'
+      db.exec('BEGIN IMMEDIATE')
+      let token
+      try {
+        token = createPasswordSetupToken(
+          db,
+          employee.email,
+          request.session.employee.id,
+          purpose,
+        )
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
+      response.json({
+        setupUrl: `${appOrigin}/?setup=${encodeURIComponent(token)}`,
+      })
+    } catch (error) {
+      next(error)
+    }
+  },
+)
+
+app.get('/api/management/:collection', requireEmployee, (request, response, next) => {
   const query = collectionQueries[request.params.collection]
   if (!query) {
     response.status(404).json({ error: 'Management collection was not found.' })
@@ -1214,7 +1448,7 @@ app.get('/api/management/:collection', (request, response, next) => {
   }
 })
 
-app.get('/api/management/tickets/:id/history', (request, response) => {
+app.get('/api/management/tickets/:id/history', requireEmployee, (request, response) => {
   response.json(
     db.prepare(`
       SELECT employee_email AS employeeEmail, status, response, created_at AS createdAt
@@ -1223,7 +1457,7 @@ app.get('/api/management/tickets/:id/history', (request, response) => {
   )
 })
 
-app.get('/api/management/tickets/:id/attachment', async (request, response, next) => {
+app.get('/api/management/tickets/:id/attachment', requireEmployee, async (request, response, next) => {
   try {
     const row = db
       .prepare('SELECT attachment_name, attachment_path FROM tickets WHERE id = ?')
@@ -1245,7 +1479,7 @@ app.get('/api/management/tickets/:id/attachment', async (request, response, next
   }
 })
 
-app.put('/api/management/tickets/:id', (request, response, next) => {
+app.put('/api/management/tickets/:id', requireEmployee, requireSameOrigin, (request, response, next) => {
   try {
     const status = text(request.body.status, 'Ticket status', 30)
     if (!allowedTicketStatuses.includes(status)) {
@@ -1289,7 +1523,7 @@ app.put('/api/management/tickets/:id', (request, response, next) => {
   }
 })
 
-app.put('/api/management/orders/:id', (request, response, next) => {
+app.put('/api/management/orders/:id', requireEmployee, requireSameOrigin, (request, response, next) => {
   try {
     const status = text(request.body.status, 'Order status', 30)
     if (!allowedOrderStatuses.includes(status)) {
@@ -1351,7 +1585,7 @@ app.put('/api/management/orders/:id', (request, response, next) => {
   }
 })
 
-app.put('/api/management/enquiries/:id', (request, response, next) => {
+app.put('/api/management/enquiries/:id', requireEmployee, requireSameOrigin, (request, response, next) => {
   try {
     const status = text(request.body.status, 'Enquiry status', 40)
     const employeeRemarks =
@@ -1621,7 +1855,11 @@ app.use((error, _request, response, next) => {
 
 app.listen(port, host, () => {
   console.log(`S.S. Technologies API listening on ${host}:${port}`)
-  if (localEmployeeAccounts.length === 0) {
-    console.warn('Employee sign-in is disabled until .employee-accounts.json is configured.')
+  if (!db.prepare(`
+    SELECT 1 FROM employees e
+    JOIN employee_credentials c ON c.employee_email = e.email
+    WHERE e.is_active = 1 LIMIT 1
+  `).get()) {
+    console.warn('Employee sign-in is disabled until an active employee password is set.')
   }
 })
