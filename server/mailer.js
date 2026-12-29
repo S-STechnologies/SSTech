@@ -1,3 +1,5 @@
+import nodemailer from 'nodemailer'
+
 const escapeHtml = (value) =>
   String(value ?? '').replace(/[&<>"']/g, (character) => ({
     '&': '&amp;',
@@ -7,7 +9,12 @@ const escapeHtml = (value) =>
     "'": '&#39;',
   })[character])
 
+let cachedTransporter = null
+let cachedTransporterKey = ''
+
 function getMailConfig() {
+  const gmailUser = process.env.GMAIL_USER?.trim() || ''
+  const gmailAppPassword = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '')
   const apiKey = process.env.RESEND_API_KEY?.trim() || ''
   const from = process.env.MAIL_FROM?.trim() || ''
   const appUrl = (
@@ -20,26 +27,67 @@ function getMailConfig() {
     .map((email) => email.trim().toLowerCase())
     .filter((email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
 
+  const useGmail = Boolean(gmailUser && gmailAppPassword)
+  const useResend = Boolean(apiKey && from)
+
   return {
-    configured: Boolean(apiKey && from),
+    useGmail,
+    useResend,
+    configured: useGmail || useResend,
+    gmailUser,
+    gmailAppPassword,
     apiKey,
-    from,
+    from: from || (gmailUser ? `S.S. Technologies <${gmailUser}>` : ''),
     appUrl,
     adminEmails,
   }
+}
+
+function getGmailTransporter(gmailUser, gmailAppPassword) {
+  const key = `${gmailUser}:${gmailAppPassword}`
+  if (cachedTransporter && cachedTransporterKey === key) return cachedTransporter
+  cachedTransporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: {
+      user: gmailUser,
+      pass: gmailAppPassword,
+    },
+  })
+  cachedTransporterKey = key
+  return cachedTransporter
 }
 
 async function sendEmail({ to, subject, html, text }) {
   const config = getMailConfig()
   if (!config.configured) {
     console.warn(
-      'Email notification skipped: set RESEND_API_KEY and MAIL_FROM to enable emails.',
+      'Email notification skipped: set GMAIL_USER + GMAIL_APP_PASSWORD (or RESEND_API_KEY + MAIL_FROM) to enable emails.',
     )
     return false
   }
 
   const recipients = (Array.isArray(to) ? to : [to]).filter(Boolean)
   if (!recipients.length) return false
+
+  if (config.useGmail) {
+    try {
+      const transporter = getGmailTransporter(
+        config.gmailUser,
+        config.gmailAppPassword,
+      )
+      await transporter.sendMail({
+        from: `S.S. Technologies <${config.gmailUser}>`,
+        to: recipients.join(', '),
+        subject,
+        html,
+        text,
+      })
+      return true
+    } catch (error) {
+      console.error('Gmail SMTP email delivery failed:', error)
+      return false
+    }
+  }
 
   try {
     const response = await fetch('https://api.resend.com/emails', {
