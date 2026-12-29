@@ -3,42 +3,64 @@ import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypt
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { Readable } from 'node:stream'
+import { del, get as getBlob, put as putBlob } from '@vercel/blob'
 import express from 'express'
 import session from 'express-session'
 import multer from 'multer'
-import { db } from './db.js'
+import { db, ensureDatabaseReady } from './db.js'
 import {
   createPasswordSetupToken,
   hashEmployeePassword,
   hashPasswordSetupToken,
   seedEmployeeAccounts,
 } from './employeeAccounts.js'
+import { sendAdminNotificationEmail, sendAssignmentEmail } from './mailer.js'
 
 const app = express()
 const port = Number(process.env.PORT || 3001)
 const host =
   process.env.HOST ||
   (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1')
-const appOriginUrl = new URL(
-  process.env.APP_ORIGIN || 'http://127.0.0.1:5173',
-)
-if (appOriginUrl.pathname !== '/' || appOriginUrl.search || appOriginUrl.hash) {
-  throw new Error('APP_ORIGIN must be an origin without a path or query string.')
+const isVercel = Boolean(process.env.VERCEL)
+const blobToken = process.env.BLOB_READ_WRITE_TOKEN?.trim() || ''
+const blobAccess = process.env.BLOB_ACCESS === 'public' ? 'public' : 'private'
+
+const rawAppOrigins = (process.env.APP_ORIGIN || 'http://127.0.0.1:5173')
+  .split(',')
+  .map((value) => value.trim())
+  .filter(Boolean)
+if (rawAppOrigins.length === 0) {
+  throw new Error('APP_ORIGIN must contain at least one valid origin.')
 }
-const appOrigin = appOriginUrl.origin
-const allowedAppOrigins = new Set([appOrigin])
+const allowedAppOrigins = new Set()
+const parsedAppOrigins = rawAppOrigins.map((value) => {
+  const url = new URL(value)
+  if (url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('APP_ORIGIN must be an origin without a path or query string.')
+  }
+  allowedAppOrigins.add(url.origin)
+  return url
+})
 if (process.env.NODE_ENV !== 'production') {
   const localHostAliases = {
     localhost: '127.0.0.1',
     '127.0.0.1': 'localhost',
   }
-  const aliasHostname = localHostAliases[appOriginUrl.hostname]
-  if (aliasHostname) {
-    const aliasUrl = new URL(appOriginUrl)
-    aliasUrl.hostname = aliasHostname
-    allowedAppOrigins.add(aliasUrl.origin)
+  for (const originUrl of parsedAppOrigins) {
+    const aliasHostname = localHostAliases[originUrl.hostname]
+    if (aliasHostname) {
+      const aliasUrl = new URL(originUrl)
+      aliasUrl.hostname = aliasHostname
+      allowedAppOrigins.add(aliasUrl.origin)
+    }
   }
 }
+
+const appPublicUrl = (
+  process.env.APP_PUBLIC_URL ||
+  parsedAppOrigins[0].origin
+).trim().replace(/\/$/, '')
 const sessionSecret =
   process.env.SESSION_SECRET ||
   (process.env.NODE_ENV === 'production'
@@ -64,33 +86,67 @@ const allowedOrderStatuses = [
   'COMPLETED',
   'CANCELLED',
 ]
+const allowedAttachmentExtensions = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.pdf',
+  '.doc',
+  '.docx',
+])
+const allowedAttachmentMimeTypes = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+])
 
 function readLocalEmployeeAccounts() {
-  const accountsPath = path.resolve('./.employee-accounts.json')
-  if (!existsSync(accountsPath)) return []
+  const envAccounts = process.env.EMPLOYEE_ACCOUNTS_JSON?.trim()
+  let rawAccounts
+  let sourceLabel
+  if (envAccounts) {
+    rawAccounts = envAccounts
+    sourceLabel = 'EMPLOYEE_ACCOUNTS_JSON'
+  } else {
+    const accountsPath = path.resolve('./.employee-accounts.json')
+    if (!existsSync(accountsPath)) return []
+    rawAccounts = readFileSync(accountsPath, 'utf8')
+    sourceLabel = '.employee-accounts.json'
+  }
 
-  const rawAccounts = readFileSync(accountsPath, 'utf8')
   let parsedAccounts
   try {
     parsedAccounts = JSON.parse(rawAccounts)
   } catch {
-    throw new Error('.employee-accounts.json must contain a valid JSON array.')
+    throw new Error(`${sourceLabel} must contain a valid JSON array.`)
   }
   if (!Array.isArray(parsedAccounts)) {
-    throw new Error('.employee-accounts.json must contain a valid JSON array.')
+    throw new Error(`${sourceLabel} must contain a valid JSON array.`)
   }
 
   const emails = new Set()
   return parsedAccounts.map((account, index) => {
     const name = typeof account?.name === 'string' ? account.name.trim() : ''
-    const email = typeof account?.email === 'string' ? account.email.trim().toLowerCase() : ''
+    const email =
+      typeof account?.email === 'string' ? account.email.trim().toLowerCase() : ''
     const password = typeof account?.password === 'string' ? account.password : ''
-    const role = account?.role === 'Admin' ? 'Admin' : account?.role === 'Employee' ? 'Employee' : ''
+    const role =
+      account?.role === 'Admin'
+        ? 'Admin'
+        : account?.role === 'Employee'
+          ? 'Employee'
+          : ''
     if (!name || name.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       throw new Error(`Local employee account ${index + 1} needs a valid name and email.`)
     }
     if (password.length < 6 || password.length > 256) {
-      throw new Error(`Local employee account ${email} needs a password between 6 and 256 characters.`)
+      throw new Error(
+        `Local employee account ${email} needs a password between 6 and 256 characters.`,
+      )
     }
     if (!role) {
       throw new Error(`Local employee account ${email} needs role "Admin" or "Employee".`)
@@ -108,60 +164,89 @@ const localEmployeeAccounts = readLocalEmployeeAccounts()
 if (!sessionSecret || sessionSecret.length < 32) {
   throw new Error('Set SESSION_SECRET to at least 32 characters before starting the server.')
 }
-if (process.env.NODE_ENV === 'production') app.set('trust proxy', 1)
-
-seedEmployeeAccounts(db, localEmployeeAccounts)
-
 if (
   process.env.NODE_ENV === 'production' &&
-  (!appOrigin.startsWith('https://') ||
-    !db.prepare("SELECT 1 FROM employees WHERE role = 'Admin' AND is_active = 1 LIMIT 1").get())
+  !parsedAppOrigins.every((url) => url.origin.startsWith('https://'))
 ) {
-  throw new Error(
-    'Production requires an HTTPS APP_ORIGIN and at least one active administrator account.',
-  )
+  throw new Error('Production requires an HTTPS APP_ORIGIN.')
+}
+if (process.env.NODE_ENV === 'production' || isVercel) {
+  app.set('trust proxy', 1)
 }
 
-db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now())
-const sessionCleanup = setInterval(() => {
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now())
-}, 15 * 60 * 1000)
-sessionCleanup.unref()
+let serverInitPromise = null
 
-class SQLiteSessionStore extends session.Store {
-  get(id, callback) {
-    try {
-      const row = db
-        .prepare('SELECT session_data, expires_at FROM sessions WHERE sid = ?')
-        .get(id)
-      if (!row || row.expires_at <= Date.now()) {
-        db.prepare('DELETE FROM sessions WHERE sid = ?').run(id)
-        callback(null, null)
-        return
+function ensureInitialized() {
+  if (!serverInitPromise) {
+    serverInitPromise = (async () => {
+      await ensureDatabaseReady()
+      await seedEmployeeAccounts(db, localEmployeeAccounts)
+      await db.run('DELETE FROM sessions WHERE expires_at <= ?', [Date.now()])
+      if (process.env.NODE_ENV === 'production') {
+        const adminRow = await db.get(`
+          SELECT COUNT(*) AS count
+          FROM employees e
+          JOIN employee_credentials c ON c.employee_email = e.email
+          WHERE e.role = 'Admin' AND e.is_active = 1
+        `)
+        if (Number(adminRow?.count || 0) === 0) {
+          throw new Error(
+            'Production requires at least one active administrator account with credentials configured.',
+          )
+        }
       }
-      callback(null, JSON.parse(row.session_data))
-    } catch (error) {
-      callback(error)
-    }
+    })().catch((error) => {
+      serverInitPromise = null
+      throw error
+    })
+  }
+  return serverInitPromise
+}
+
+if (!isVercel) {
+  const sessionCleanup = setInterval(() => {
+    ensureInitialized()
+      .then(() => db.run('DELETE FROM sessions WHERE expires_at <= ?', [Date.now()]))
+      .catch(() => {})
+  }, 15 * 60 * 1000)
+  sessionCleanup.unref()
+}
+
+class LibSQLSessionStore extends session.Store {
+  get(id, callback) {
+    ensureInitialized()
+      .then(async () => {
+        const row = await db.get(
+          'SELECT session_data, expires_at FROM sessions WHERE sid = ?',
+          [id],
+        )
+        if (!row || Number(row.expires_at) <= Date.now()) {
+          await db.run('DELETE FROM sessions WHERE sid = ?', [id])
+          callback(null, null)
+          return
+        }
+        callback(null, JSON.parse(row.session_data))
+      })
+      .catch((error) => callback(error))
   }
 
   set(id, value, callback = () => {}) {
-    try {
-      const expiresAt =
-        value.cookie?.expires
+    ensureInitialized()
+      .then(async () => {
+        const expiresAt = value.cookie?.expires
           ? new Date(value.cookie.expires).getTime()
           : Date.now() + sessionDuration
-      db.prepare(`
-        INSERT INTO sessions (sid, session_data, expires_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(sid) DO UPDATE SET
-          session_data = excluded.session_data,
-          expires_at = excluded.expires_at
-      `).run(id, JSON.stringify(value), expiresAt)
-      callback(null)
-    } catch (error) {
-      callback(error)
-    }
+        await db.run(
+          `INSERT INTO sessions (sid, session_data, expires_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(sid) DO UPDATE SET
+            session_data = excluded.session_data,
+            expires_at = excluded.expires_at`,
+          [id, JSON.stringify(value), expiresAt],
+        )
+        callback(null)
+      })
+      .catch((error) => callback(error))
   }
 
   touch(id, value, callback = () => {}) {
@@ -169,34 +254,45 @@ class SQLiteSessionStore extends session.Store {
   }
 
   destroy(id, callback = () => {}) {
-    try {
-      db.prepare('DELETE FROM sessions WHERE sid = ?').run(id)
-      callback(null)
-    } catch (error) {
-      callback(error)
-    }
+    ensureInitialized()
+      .then(async () => {
+        await db.run('DELETE FROM sessions WHERE sid = ?', [id])
+        callback(null)
+      })
+      .catch((error) => callback(error))
   }
 }
 
 app.disable('x-powered-by')
+app.use(async (request, _response, next) => {
+  if (request.path.startsWith('/api/')) {
+    try {
+      await ensureInitialized()
+    } catch (error) {
+      next(error)
+      return
+    }
+  }
+  next()
+})
 app.use(express.json({ limit: '1mb' }))
 app.use(
   session({
     name: 'sst.sid',
     secret: sessionSecret,
-    store: new SQLiteSessionStore(),
+    store: new LibSQLSessionStore(),
     resave: false,
     saveUninitialized: false,
     rolling: true,
     cookie: {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
+      secure: process.env.NODE_ENV === 'production' || isVercel,
       sameSite: 'lax',
       maxAge: sessionDuration,
     },
   }),
 )
-app.use((request, response, next) => {
+app.use((_request, response, next) => {
   response.setHeader('X-Content-Type-Options', 'nosniff')
   response.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
   next()
@@ -204,17 +300,13 @@ app.use((request, response, next) => {
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+  limits: { fileSize: isVercel ? 4 * 1024 * 1024 : 10 * 1024 * 1024, files: 1 },
   fileFilter: (_request, file, callback) => {
-    const allowedTypes = new Set([
-      'image/jpeg',
-      'image/png',
-      'image/webp',
-      'application/pdf',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    ])
-    if (!allowedTypes.has(file.mimetype)) {
+    const ext = path.extname(file.originalname || '').toLowerCase()
+    if (
+      !allowedAttachmentMimeTypes.has(file.mimetype) ||
+      !allowedAttachmentExtensions.has(ext)
+    ) {
       callback(
         Object.assign(
           new Error('Attach a JPG, PNG, WebP, PDF, DOC, or DOCX file.'),
@@ -227,55 +319,54 @@ const upload = multer({
   },
 })
 
-function employeeAssignment(value) {
+async function employeeAssignment(value) {
   const email = typeof value === 'string' ? value.trim().toLowerCase() : ''
   if (!email) return null
-  const employee = db.prepare(`
-    SELECT e.email FROM employees e
-    JOIN employee_credentials c ON c.employee_email = e.email
-    WHERE e.email = ? AND e.is_active = 1
-  `).get(email)
+  const employee = await db.get(
+    'SELECT email FROM employees WHERE email = ? AND is_active = 1',
+    [email],
+  )
   if (!employee) {
     throw Object.assign(
-      new Error('Assign the record to an authorized employee email address.'),
+      new Error('Assign the record to an active employee email address.'),
       { status: 400 },
     )
   }
   return employee.email
 }
 
-function activeEmployee(employee) {
-  const email = typeof employee?.email === 'string'
-    ? employee.email.trim().toLowerCase()
-    : ''
+async function activeEmployee(employee) {
+  const email =
+    typeof employee?.email === 'string' ? employee.email.trim().toLowerCase() : ''
   const id = typeof employee?.id === 'string' ? employee.id : ''
   if (!email || !id) return null
-  return db.prepare(`
-    SELECT e.id, e.name, e.email, e.role
-    FROM employees e
-    JOIN employee_credentials c ON c.employee_email = e.email
-    WHERE e.email = ? AND e.id = ? AND e.is_active = 1
-  `).get(email, id) || null
+  return (
+    (await db.get(
+      `SELECT e.id, e.name, e.email, e.role
+      FROM employees e
+      JOIN employee_credentials c ON c.employee_email = e.email
+      WHERE e.email = ? AND e.id = ? AND e.is_active = 1`,
+      [email, id],
+    )) || null
+  )
 }
 
-function requireEmployee(request, response, next) {
-  const employee = activeEmployee(request.session.employee)
-  if (!employee) {
-    response.status(401).json({ error: 'Employee sign-in is required.' })
-    return
+async function requireEmployee(request, response, next) {
+  try {
+    const employee = await activeEmployee(request.session.employee)
+    if (!employee) {
+      response.status(401).json({ error: 'Employee sign-in is required.' })
+      return
+    }
+    request.session.employee = employee
+    next()
+  } catch (error) {
+    next(error)
   }
-  request.session.employee = employee
-  next()
 }
 
 function requireAdmin(request, response, next) {
-  const employee = activeEmployee(request.session.employee)
-  if (!employee) {
-    response.status(401).json({ error: 'Employee sign-in is required.' })
-    return
-  }
-  request.session.employee = employee
-  if (employee.role !== 'Admin') {
+  if (request.session.employee?.role !== 'Admin') {
     response.status(403).json({ error: 'Administrator access is required.' })
     return
   }
@@ -331,36 +422,26 @@ function stockQuantity(value) {
   return quantity
 }
 
-function upsertCustomer({ customerName, companyName, email, phone }) {
-  return db.prepare(`
-    INSERT INTO customers (id, name, company_name, email, contact_number)
+async function upsertCustomer(tx, { customerName, companyName, email, phone }) {
+  const row = await tx.get(
+    `INSERT INTO customers (id, name, company_name, email, contact_number)
     VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(email) DO UPDATE SET
       name = excluded.name,
       company_name = CASE WHEN excluded.company_name = ''
         THEN customers.company_name ELSE excluded.company_name END,
       contact_number = excluded.contact_number
-    RETURNING id
-  `).get(randomUUID(), customerName, companyName || '', email, phone).id
+    RETURNING id`,
+    [randomUUID(), customerName, companyName || '', email, phone],
+  )
+  return row.id
 }
 
 function newRecordId(prefix) {
   return `${prefix}-${new Date().getFullYear()}-${randomBytes(5).toString('hex').toUpperCase()}`
 }
 
-function transaction(callback) {
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const result = callback()
-    db.exec('COMMIT')
-    return result
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
-}
-
-function validateProductStock(items) {
+async function validateProductStock(tx, items) {
   const requestedByProduct = new Map()
   for (const item of items) {
     const requested = (requestedByProduct.get(item.id) || 0) + item.quantity
@@ -372,19 +453,19 @@ function validateProductStock(items) {
     requestedByProduct.set(item.id, requested)
   }
 
-  const getProduct = db.prepare(`
-    SELECT name, sku, quantity_on_hand AS quantityOnHand,
-      availability_status AS availabilityStatus
-    FROM products WHERE id = ?
-  `)
   for (const [productId, requested] of requestedByProduct) {
-    const product = getProduct.get(productId)
+    const product = await tx.get(
+      `SELECT name, sku, quantity_on_hand AS quantityOnHand,
+        availability_status AS availabilityStatus
+      FROM products WHERE id = ?`,
+      [productId],
+    )
     if (!product || product.availabilityStatus !== 'Available') {
       throw Object.assign(new Error('A selected product is no longer available.'), {
         status: 400,
       })
     }
-    if (requested > product.quantityOnHand) {
+    if (requested > Number(product.quantityOnHand)) {
       throw Object.assign(
         new Error(
           `Only ${product.quantityOnHand} units of ${product.name} are currently available.`,
@@ -395,42 +476,45 @@ function validateProductStock(items) {
   }
 }
 
-function adjustOrderStock(orderId, direction) {
-  const orderItems = db.prepare(`
-    SELECT product_id AS productId, SUM(quantity) AS quantity
+async function adjustOrderStock(tx, orderId, direction) {
+  const orderItems = await tx.all(
+    `SELECT product_id AS productId, SUM(quantity) AS quantity
     FROM order_items
     WHERE order_id = ?
-    GROUP BY product_id
-  `).all(orderId)
+    GROUP BY product_id`,
+    [orderId],
+  )
   if (!orderItems.length) return false
 
-  const getProduct = db.prepare(`
-    SELECT name, sku, quantity_on_hand AS quantityOnHand
-    FROM products WHERE id = ?
-  `)
   for (const item of orderItems) {
+    const qty = Number(item.quantity)
     if (direction < 0) {
-      const updated = db.prepare(`
-        UPDATE products
+      const updated = await tx.run(
+        `UPDATE products
         SET quantity_on_hand = quantity_on_hand - ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ? AND quantity_on_hand >= ?
-      `).run(item.quantity, item.productId, item.quantity)
+        WHERE id = ? AND quantity_on_hand >= ?`,
+        [qty, item.productId, qty],
+      )
       if (!updated.changes) {
-        const product = getProduct.get(item.productId)
+        const product = await tx.get(
+          'SELECT name, sku, quantity_on_hand AS quantityOnHand FROM products WHERE id = ?',
+          [item.productId],
+        )
         const available = product?.quantityOnHand ?? 0
         throw Object.assign(
           new Error(
-            `Insufficient stock for ${product?.name || item.productId}: ${available} available, ${item.quantity} requested.`,
+            `Insufficient stock for ${product?.name || item.productId}: ${available} available, ${qty} requested.`,
           ),
           { status: 409 },
         )
       }
     } else {
-      db.prepare(`
-        UPDATE products
+      await tx.run(
+        `UPDATE products
         SET quantity_on_hand = quantity_on_hand + ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(item.quantity, item.productId)
+        WHERE id = ?`,
+        [qty, item.productId],
+      )
     }
   }
   return true
@@ -439,48 +523,61 @@ function adjustOrderStock(orderId, direction) {
 app.get('/api/health', (_request, response) => {
   response.json({
     status: 'ok',
-    localAuthConfigured: Boolean(
-      db.prepare(`
-        SELECT 1 FROM employee_credentials c
-        JOIN employees e ON e.email = c.employee_email
-        WHERE e.is_active = 1 LIMIT 1
-      `).get(),
-    ),
+    localAuthConfigured: localEmployeeAccounts.length > 0,
+    blobStorageConfigured: Boolean(blobToken),
   })
 })
 
-app.get('/api/auth/me', (request, response) => {
-  response.setHeader('Cache-Control', 'no-store')
-  const employee = activeEmployee(request.session.employee)
-  if (employee) request.session.employee = employee
-  else if (request.session.employee) delete request.session.employee
-  response.json({ employee })
+app.get('/api/auth/me', async (request, response, next) => {
+  try {
+    response.setHeader('Cache-Control', 'no-store')
+    const employee = await activeEmployee(request.session.employee)
+    if (employee) request.session.employee = employee
+    else if (request.session.employee) delete request.session.employee
+    response.json({ employee })
+  } catch (error) {
+    next(error)
+  }
 })
 
-app.post('/api/auth/login', requireSameOrigin, (request, response, next) => {
+app.post('/api/auth/login', requireSameOrigin, async (request, response, next) => {
   try {
-    const email = typeof request.body?.email === 'string'
-      ? request.body.email.trim().toLowerCase()
-      : ''
-    const password = typeof request.body?.password === 'string'
-      ? request.body.password
-      : ''
+    const credentialCount = Number(
+      (await db.get('SELECT COUNT(*) AS count FROM employee_credentials'))?.count || 0,
+    )
+    if (credentialCount === 0) {
+      response.status(503).json({
+        error:
+          'Employee sign-in accounts are not configured yet. Add credentials in Turso, EMPLOYEE_ACCOUNTS_JSON, or .employee-accounts.json.',
+      })
+      return
+    }
+    const email =
+      typeof request.body?.email === 'string'
+        ? request.body.email.trim().toLowerCase()
+        : ''
+    const password =
+      typeof request.body?.password === 'string' ? request.body.password : ''
     if (!email || email.length > 320 || !password || password.length > 256) {
       response.status(401).json({ error: 'Email or password is incorrect.' })
       return
     }
 
-    const account = db.prepare(`
-      SELECT e.id, e.name, e.email, e.role, c.password_salt AS passwordSalt,
+    const account = await db.get(
+      `SELECT e.id, e.name, e.email, e.role, c.password_salt AS passwordSalt,
         c.password_hash AS passwordHash
       FROM employee_credentials c
       JOIN employees e ON e.email = c.employee_email
-      WHERE c.employee_email = ? AND e.is_active = 1
-    `).get(email)
+      WHERE c.employee_email = ? AND e.is_active = 1`,
+      [email],
+    )
     const salt = account ? Buffer.from(account.passwordSalt, 'hex') : Buffer.alloc(16)
     const suppliedHash = scryptSync(password, salt, 64)
-    const storedHash = account ? Buffer.from(account.passwordHash, 'hex') : Buffer.alloc(64)
-    const matches = storedHash.length === suppliedHash.length &&
+    const storedHash = account
+      ? Buffer.from(account.passwordHash, 'hex')
+      : Buffer.alloc(64)
+    const matches =
+      storedHash.length === suppliedHash.length &&
       timingSafeEqual(suppliedHash, storedHash)
 
     if (!account || !matches) {
@@ -522,25 +619,30 @@ app.post('/api/auth/logout', requireSameOrigin, (request, response, next) => {
     }
     response.clearCookie('sst.sid', {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
+      secure: process.env.NODE_ENV === 'production' || isVercel,
       sameSite: 'lax',
     })
     response.status(204).end()
   })
 })
 
-app.get('/api/auth/profile', requireEmployee, (request, response) => {
-  response.setHeader('Cache-Control', 'no-store')
-  response.json(
-    db.prepare(`
-      SELECT id, name, email, role, is_active AS isActive,
-        created_at AS createdAt
-      FROM employees WHERE id = ?
-    `).get(request.session.employee.id),
-  )
+app.get('/api/auth/profile', requireEmployee, async (request, response, next) => {
+  try {
+    response.setHeader('Cache-Control', 'no-store')
+    response.json(
+      await db.get(
+        `SELECT id, name, email, role, is_active AS isActive,
+          created_at AS createdAt
+        FROM employees WHERE id = ?`,
+        [request.session.employee.id],
+      ),
+    )
+  } catch (error) {
+    next(error)
+  }
 })
 
-app.post('/api/auth/password-setup', requireSameOrigin, (request, response, next) => {
+app.post('/api/auth/password-setup', requireSameOrigin, async (request, response, next) => {
   try {
     const token = typeof request.body?.token === 'string' ? request.body.token : ''
     const password = typeof request.body?.password === 'string' ? request.body.password : ''
@@ -553,48 +655,47 @@ app.post('/api/auth/password-setup', requireSameOrigin, (request, response, next
       return
     }
 
-    db.exec('BEGIN IMMEDIATE')
-    let setup
-    try {
-      setup = db.prepare(`
-        SELECT t.employee_email AS email, t.purpose,
+    const setup = await db.transaction(async (tx) => {
+      const found = await tx.get(
+        `SELECT t.employee_email AS email, t.purpose,
           e.id, e.name, e.role
         FROM employee_password_setup_tokens t
         JOIN employees e ON e.email = t.employee_email
-        WHERE t.token_hash = ? AND t.expires_at > ?
-      `).get(hashPasswordSetupToken(token), Date.now())
-      if (!setup) {
-        db.exec('ROLLBACK')
-        response.status(410).json({ error: 'This setup link is invalid or expired. Ask an administrator for a new link.' })
-        return
-      }
+        WHERE t.token_hash = ? AND t.expires_at > ?`,
+        [hashPasswordSetupToken(token), Date.now()],
+      )
+      if (!found) return null
 
       const { salt, hash } = hashEmployeePassword(password)
-      db.prepare(`
-        INSERT INTO employee_credentials
+      await tx.run(
+        `INSERT INTO employee_credentials
           (employee_email, password_salt, password_hash)
         VALUES (?, ?, ?)
         ON CONFLICT(employee_email) DO UPDATE SET
           password_salt = excluded.password_salt,
           password_hash = excluded.password_hash,
-          updated_at = CURRENT_TIMESTAMP
-      `).run(setup.email, salt, hash)
-      if (setup.purpose === 'invite') {
-        db.prepare(`
-          UPDATE employees SET is_active = 1, updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `).run(setup.id)
+          updated_at = CURRENT_TIMESTAMP`,
+        [found.email, salt, hash],
+      )
+      if (found.purpose === 'invite') {
+        await tx.run(
+          'UPDATE employees SET is_active = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [found.id],
+        )
       }
-      db.prepare(
+      await tx.run(
         'DELETE FROM employee_password_setup_tokens WHERE employee_email = ?',
-      ).run(setup.email)
-      db.exec('COMMIT')
-    } catch (error) {
-      db.exec('ROLLBACK')
-      throw error
+        [found.email],
+      )
+      return found
+    })
+
+    if (!setup) {
+      response.status(410).json({ error: 'This setup link is invalid or expired. Ask an administrator for a new link.' })
+      return
     }
 
-    const employee = activeEmployee(setup)
+    const employee = await activeEmployee(setup)
     if (!employee) {
       response.setHeader('Cache-Control', 'no-store')
       response.json({ employee: null, accountInactive: true })
@@ -620,32 +721,41 @@ app.post('/api/auth/password-setup', requireSameOrigin, (request, response, next
   }
 })
 
-app.get('/api/products', (_request, response) => {
-  const products = db.prepare(`
-    SELECT id, name, brand, model, sku, description, price,
-      default_discount AS defaultDiscount, tax_percentage AS taxRate,
-      warranty_period AS warrantyPeriod, availability_status AS availabilityStatus,
-      quantity_on_hand AS quantityOnHand
-    FROM products
-    WHERE availability_status = 'Available' AND quantity_on_hand > 0
-    ORDER BY name
-  `).all()
-  response.json(products)
+app.get('/api/products', async (_request, response, next) => {
+  try {
+    const products = await db.all(`
+      SELECT id, name, brand, model, sku, description, price,
+        default_discount AS defaultDiscount, tax_percentage AS taxRate,
+        warranty_period AS warrantyPeriod, availability_status AS availabilityStatus,
+        quantity_on_hand AS quantityOnHand
+      FROM products
+      WHERE availability_status = 'Available' AND quantity_on_hand > 0
+      ORDER BY name
+    `)
+    response.json(products)
+  } catch (error) {
+    next(error)
+  }
 })
 
-app.get('/api/services', (_request, response) => {
-  response.json(
-    db.prepare(`
-      SELECT id, name, description, category, price
-      FROM services
-      WHERE status = 'Active'
-      ORDER BY name
-    `).all(),
-  )
+app.get('/api/services', async (_request, response, next) => {
+  try {
+    response.json(
+      await db.all(`
+        SELECT id, name, description, category, price
+        FROM services
+        WHERE status = 'Active'
+        ORDER BY name
+      `),
+    )
+  } catch (error) {
+    next(error)
+  }
 })
 
 app.post('/api/tickets', upload.single('attachment'), async (request, response, next) => {
-  let savedAttachmentPath
+  let savedAttachmentPath = null
+  let savedBlobUrl = null
   try {
     const customerName = text(request.body.customerName, 'Customer name', 120)
     const email = emailAddress(request.body.email)
@@ -665,45 +775,78 @@ app.post('/api/tickets', upload.single('attachment'), async (request, response, 
     const ticketId = newRecordId('SST-TKT')
     const attachmentName = request.file?.originalname.slice(0, 255) || null
     if (request.file) {
-      await mkdir(uploadDirectory, { recursive: true })
-      savedAttachmentPath = path.join(
-        uploadDirectory,
-        `${randomUUID()}${path.extname(request.file.originalname).toLowerCase()}`,
-      )
-      await writeFile(savedAttachmentPath, request.file.buffer, {
-        flag: 'wx',
-        mode: 0o600,
-      })
+      const ext = path.extname(request.file.originalname).toLowerCase()
+      if (blobToken) {
+        const blob = await putBlob(`tickets/${ticketId}/${randomUUID()}${ext}`, request.file.buffer, {
+          access: blobAccess,
+          contentType: request.file.mimetype,
+          addRandomSuffix: false,
+          token: blobToken,
+        })
+        savedBlobUrl = blob.url
+      } else if (!isVercel) {
+        await mkdir(uploadDirectory, { recursive: true })
+        savedAttachmentPath = path.join(uploadDirectory, `${randomUUID()}${ext}`)
+        await writeFile(savedAttachmentPath, request.file.buffer, {
+          flag: 'wx',
+          mode: 0o600,
+        })
+      } else {
+        throw Object.assign(
+          new Error('File upload storage is not configured (set BLOB_READ_WRITE_TOKEN).'),
+          { status: 503 },
+        )
+      }
     }
 
-    transaction(() => {
-      const customerId = upsertCustomer({
+    await db.transaction(async (tx) => {
+      const customerId = await upsertCustomer(tx, {
         customerName,
         companyName,
         email,
         phone,
       })
-      db.prepare(`
-        INSERT INTO tickets
-          (id, customer_id, category, subject, description, priority, attachment_name, attachment_path)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        ticketId,
-        customerId,
+      await tx.run(
+        `INSERT INTO tickets
+          (id, customer_id, category, subject, description, priority, attachment_name, attachment_path, attachment_url)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          ticketId,
+          customerId,
+          category,
+          subject,
+          description,
+          priority,
+          attachmentName,
+          savedAttachmentPath,
+          savedBlobUrl,
+        ],
+      )
+      await tx.run(
+        `INSERT INTO ticket_history (id, ticket_id, employee_email, status, response)
+        VALUES (?, ?, ?, 'Open', 'Ticket submitted by customer.')`,
+        [randomUUID(), ticketId, 'Customer'],
+      )
+    })
+
+    void sendAdminNotificationEmail({
+      type: 'ticket',
+      record: {
+        id: ticketId,
+        priority,
         category,
+        customerName,
+        email,
+        phone,
         subject,
         description,
-        priority,
-        attachmentName,
-        savedAttachmentPath || null,
-      )
-      db.prepare(`
-        INSERT INTO ticket_history (id, ticket_id, employee_email, status, response)
-        VALUES (?, ?, ?, 'Open', 'Ticket submitted by customer.')
-      `).run(randomUUID(), ticketId, 'Customer')
+      },
     })
     response.status(201).json({ ticketId, status: 'Open' })
   } catch (error) {
+    if (savedBlobUrl && blobToken) {
+      await del(savedBlobUrl, { token: blobToken }).catch(() => {})
+    }
     if (savedAttachmentPath) {
       try {
         await unlink(savedAttachmentPath)
@@ -717,7 +860,7 @@ app.post('/api/tickets', upload.single('attachment'), async (request, response, 
   }
 })
 
-app.post('/api/enquiries', (request, response, next) => {
+app.post('/api/enquiries', async (request, response, next) => {
   try {
     const customerName = text(request.body.customerName, 'Customer name', 120)
     const email = emailAddress(request.body.email)
@@ -730,17 +873,18 @@ app.post('/api/enquiries', (request, response, next) => {
     const subject = text(request.body.subject, 'Subject', 200)
     const description = text(request.body.description, 'Query description', 10000)
     const enquiryId = newRecordId('SST-QRY')
-    transaction(() => {
-      const customerId = upsertCustomer({
+    await db.transaction(async (tx) => {
+      const customerId = await upsertCustomer(tx, {
         customerName,
         companyName,
         email,
         phone,
       })
-      db.prepare(`
-        INSERT INTO enquiries (id, customer_id, category, subject, description)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(enquiryId, customerId, category, subject, description)
+      await tx.run(
+        `INSERT INTO enquiries (id, customer_id, category, subject, description)
+        VALUES (?, ?, ?, ?, ?)`,
+        [enquiryId, customerId, category, subject, description],
+      )
     })
     response.status(201).json({ enquiryId })
   } catch (error) {
@@ -748,7 +892,7 @@ app.post('/api/enquiries', (request, response, next) => {
   }
 })
 
-app.post('/api/orders', (request, response, next) => {
+app.post('/api/orders', async (request, response, next) => {
   try {
     const customerName = text(request.body.customerName, 'Customer name', 120)
     const email = emailAddress(request.body.email)
@@ -790,30 +934,43 @@ app.post('/api/orders', (request, response, next) => {
       1000,
     )
     const paymentTerms = text(request.body.paymentTerms, 'Payment terms', 100)
-    const productRows = items.map((item) => {
+
+    const productRows = []
+    for (const item of items) {
       const productId = text(item.productId, 'Product', 120)
       const quantity = Number(item.quantity)
       if (!Number.isSafeInteger(quantity) || quantity < 1) {
-        throw Object.assign(new Error('Product quantity must be a positive whole number.'), {
-          status: 400,
-        })
+        throw Object.assign(
+          new Error('Product quantity must be a positive whole number.'),
+          { status: 400 },
+        )
       }
-      const product = db
-        .prepare(`
-          SELECT id, name, sku, price, default_discount, tax_percentage, warranty_period,
-            quantity_on_hand AS quantityOnHand
-          FROM products
-          WHERE id = ? AND availability_status = 'Available'
-        `)
-        .get(productId)
+      const product = await db.get(
+        `SELECT id, name, sku, price, default_discount, tax_percentage, warranty_period,
+          quantity_on_hand AS quantityOnHand
+        FROM products
+        WHERE id = ? AND availability_status = 'Available'`,
+        [productId],
+      )
       if (!product) {
         throw Object.assign(new Error('A selected product is no longer available.'), {
           status: 400,
         })
       }
-      return { ...product, quantity }
-    })
-    if (!db.prepare("SELECT 1 FROM services WHERE id = ? AND status = 'Active'").get(serviceId)) {
+      productRows.push({
+        ...product,
+        price: Number(product.price),
+        default_discount: Number(product.default_discount),
+        tax_percentage: Number(product.tax_percentage),
+        quantity,
+      })
+    }
+    if (
+      !(await db.get(
+        "SELECT 1 AS ok FROM services WHERE id = ? AND status = 'Active'",
+        [serviceId],
+      ))
+    ) {
       throw Object.assign(new Error('Choose an available service.'), { status: 400 })
     }
 
@@ -837,62 +994,81 @@ app.post('/api/orders', (request, response, next) => {
       0,
     )
     const total = subtotal - discount + tax
-    const customerId = transaction(() => {
-      validateProductStock(productRows)
-      const id = upsertCustomer({
+
+    const customerId = await db.transaction(async (tx) => {
+      await validateProductStock(tx, productRows)
+      const id = await upsertCustomer(tx, {
         customerName,
         companyName,
         email,
         phone,
       })
-      db.prepare(`
-        UPDATE customers SET address = ? WHERE id = ?
-      `).run(address, id)
-      db.prepare(`
-        INSERT INTO orders
+      await tx.run('UPDATE customers SET address = ? WHERE id = ?', [address, id])
+      await tx.run(
+        `INSERT INTO orders
           (id, customer_id, service_id, payment_terms, expected_delivery, delivery_address,
            warranty_details, notes, subtotal, tax, discount, total_amount)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        orderId,
-        id,
-        serviceId,
-        paymentTerms,
-        expectedDelivery || null,
-        deliveryAddress,
-        productRows.map((item) => `${item.name}: ${item.warranty_period}`).join('; '),
-        typeof request.body.notes === 'string' ? request.body.notes.trim().slice(0, 4000) : '',
-        subtotal,
-        tax,
-        discount,
-        total,
-      )
-      const insertItem = db.prepare(`
-        INSERT INTO order_items (id, order_id, product_id, quantity, price, tax_percentage, discount)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `)
-      for (const item of productRows) {
-        insertItem.run(
-          randomUUID(),
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
           orderId,
-          item.id,
-          item.quantity,
-          item.price,
-          item.tax_percentage,
-          item.default_discount,
+          id,
+          serviceId,
+          paymentTerms,
+          expectedDelivery || null,
+          deliveryAddress,
+          productRows.map((item) => `${item.name}: ${item.warranty_period}`).join('; '),
+          typeof request.body.notes === 'string'
+            ? request.body.notes.trim().slice(0, 4000)
+            : '',
+          subtotal,
+          tax,
+          discount,
+          total,
+        ],
+      )
+      for (const item of productRows) {
+        await tx.run(
+          `INSERT INTO order_items (id, order_id, product_id, quantity, price, tax_percentage, discount)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            randomUUID(),
+            orderId,
+            item.id,
+            item.quantity,
+            item.price,
+            item.tax_percentage,
+            item.default_discount,
+          ],
         )
       }
-      db.prepare(`
-        INSERT INTO enquiries (id, customer_id, category, subject, description)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(
-        newRecordId('SST-QRY'),
-        id,
-        'Quote request',
-        `Quote request for ${productRows.map((item) => item.name).join(', ')}`,
-        `Service requested: ${serviceId}`,
+      await tx.run(
+        `INSERT INTO enquiries (id, customer_id, category, subject, description)
+        VALUES (?, ?, ?, ?, ?)`,
+        [
+          newRecordId('SST-QRY'),
+          id,
+          'Quote request',
+          `Quote request for ${productRows.map((item) => item.name).join(', ')}`,
+          `Service requested: ${serviceId}`,
+        ],
       )
       return id
+    })
+
+    void sendAdminNotificationEmail({
+      type: 'order',
+      record: {
+        id: orderId,
+        customerName,
+        companyName,
+        email,
+        phone,
+        itemsSummary: productRows
+          .map((item) => `${item.quantity}x ${item.name}`)
+          .join(', '),
+        total,
+        deliveryAddress,
+      },
     })
     response.status(201).json({
       orderId,
@@ -914,272 +1090,315 @@ app.use('/api/management', requireEmployee, (request, response, next) => {
   next()
 })
 
-app.get('/api/management/summary', requireEmployee, (_request, response) => {
-  const count = (query) => db.prepare(query).get().count
-  response.json({
-    totalOrders: count('SELECT COUNT(*) AS count FROM orders'),
-    pendingOrders: count("SELECT COUNT(*) AS count FROM orders WHERE status IN ('NEW', 'PROCESSING')"),
-    openTickets: count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Open', 'In Progress', 'Pending')"),
-    resolvedTickets: count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Resolved', 'Closed')"),
-    newEnquiries: count("SELECT COUNT(*) AS count FROM enquiries WHERE status = 'New'"),
-  })
-})
-
-app.post('/api/management/import-browser-data', requireAdmin, requireSameOrigin, (request, response, next) => {
+app.get('/api/management/summary', async (_request, response, next) => {
   try {
-    const legacy = request.body
-    if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
-      throw Object.assign(new Error('The saved browser records are invalid.'), {
-        status: 400,
-      })
-    }
-    const legacyOrders = legacy.orders || []
-    const legacyTickets = legacy.tickets || []
-    const legacyQuotes = legacy.quotations || []
-    if (
-      !Array.isArray(legacyOrders) ||
-      !Array.isArray(legacyTickets) ||
-      !Array.isArray(legacyQuotes) ||
-      [...legacyOrders, ...legacyTickets, ...legacyQuotes].some(
-        (record) => !record || typeof record !== 'object' || Array.isArray(record),
-      ) ||
-      legacyOrders.length > 500 ||
-      legacyTickets.length > 500 ||
-      legacyQuotes.length > 500
-    ) {
-      throw Object.assign(new Error('The saved browser records are invalid or exceed the import limit.'), {
-        status: 400,
-      })
-    }
-
-    const safeString = (value, fallback = '', limit = 4000) =>
-      typeof value === 'string' ? value.trim().slice(0, limit) : fallback
-    const imported = transaction(() => {
-      const result = { orders: 0, tickets: 0, enquiries: 0 }
-      const findOrCreateCustomer = (record, recordId) => {
-        const name = safeString(record.customerName || record.customer, 'Unknown customer', 120)
-        const email = safeString(record.email, '', 254).toLowerCase() ||
-          `legacy-${recordId.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 80)}@migrated.invalid`
-        return upsertCustomer({
-          customerName: name,
-          companyName: safeString(record.company || record.companyName, '', 160),
-          email,
-          phone: safeString(record.phone, 'Not provided', 30),
-        })
-      }
-
-      for (const order of legacyOrders) {
-        const id = safeString(order.orderId || order.id, '', 120)
-        if (!id) continue
-        const customerId = findOrCreateCustomer(order, id)
-        const legacyItems = Array.isArray(order.items) ? order.items.slice(0, 50) : []
-        if (
-          legacyItems.some(
-            (item) => !item || typeof item !== 'object' || Array.isArray(item),
-          )
-        ) {
-          throw Object.assign(new Error(`Saved order ${id} contains invalid items.`), {
-            status: 400,
-          })
-        }
-        let subtotal = 0
-        let tax = 0
-        let discount = 0
-        const normalizedItems = legacyItems.map((item) => {
-          const sku = safeString(item.code || item.sku, '', 120)
-          const name = safeString(item.name, 'Migrated product', 180)
-          const price = Number(item.unitPrice)
-          const quantity = Number(item.qty || item.quantity)
-          const taxRate = Number(item.taxRate) || 0
-          const itemDiscount = Number(item.discount) || 0
-          if (!sku || !Number.isFinite(price) || price < 0 ||
-              !Number.isInteger(quantity) || quantity < 1 || quantity > 999 ||
-              !Number.isFinite(taxRate) || taxRate < 0) {
-            throw Object.assign(
-              new Error(`Saved order ${id} contains an invalid product line item.`),
-              { status: 400 },
-            )
-          }
-          let product = db.prepare('SELECT id FROM products WHERE sku = ?').get(sku)
-          if (!product) {
-            const productId = randomUUID()
-            db.prepare(`
-              INSERT INTO products
-                (id, name, brand, sku, price, tax_percentage, warranty_period)
-              VALUES (?, ?, ?, ?, ?, ?, ?)
-            `).run(
-              productId,
-              name,
-              safeString(item.brand, 'Unspecified', 100),
-              sku,
-              price,
-              taxRate,
-              item.warrantyYears ? `${item.warrantyYears} years` : '',
-            )
-            product = { id: productId }
-          }
-          const base = price * quantity
-          const taxable = Math.max(0, base - itemDiscount)
-          subtotal += base
-          tax += Math.round((taxable * taxRate) / 100)
-          discount += itemDiscount
-          return {
-            productId: product.id,
-            price,
-            quantity,
-            taxRate,
-            discount: itemDiscount,
-            warranty: item.warrantyYears ? `${item.warrantyYears} years` : '',
-          }
-        }).filter(Boolean)
-        const orderStatus = allowedOrderStatuses.includes(order.status)
-          ? order.status
-          : 'NEW'
-        const serviceName = safeString(order.service, '', 180)
-        const service = serviceName
-          ? db.prepare('SELECT id FROM services WHERE name = ? COLLATE NOCASE').get(serviceName)
-          : null
-        const total = Number.isFinite(Number(order.total))
-          ? Number(order.total)
-          : Math.max(0, subtotal - discount + tax)
-        const assigned = safeString(order.assignedTo, '', 254).toLowerCase()
-        const assignedEmployee = db
-          .prepare('SELECT email FROM employees WHERE email = ?')
-          .get(assigned)?.email || null
-        const legacyNotes = [
-          safeString(order.notes, '', 3500),
-          assigned && !assignedEmployee ? `Legacy assignee: ${assigned}` : '',
-        ].filter(Boolean).join('\n')
-        const inserted = db.prepare(`
-          INSERT OR IGNORE INTO orders
-            (id, customer_id, service_id, status, assigned_employee, payment_terms,
-             expected_delivery, delivery_address, warranty_details, tracking_id,
-             notes, subtotal, tax, discount, total_amount)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          id,
-          customerId,
-          service?.id || null,
-          orderStatus,
-          assignedEmployee,
-          safeString(order.paymentTerm, '', 100),
-          safeString(order.expectedDelivery, '', 30) || null,
-          safeString(order.deliveryAddress, '', 1000),
-          normalizedItems.map((item) => item.warranty).filter(Boolean).join('; '),
-          safeString(order.trackingId || order.courierNo, '', 160),
-          legacyNotes,
-          subtotal,
-          tax,
-          discount,
-          Math.max(0, total),
-        )
-        if (inserted.changes) {
-          result.orders += 1
-          db.prepare('UPDATE customers SET address = ? WHERE id = ?').run(
-            safeString(order.address, '', 1000),
-            customerId,
-          )
-          const insertItem = db.prepare(`
-            INSERT INTO order_items (id, order_id, product_id, quantity, price, tax_percentage, discount)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-          `)
-          for (const item of normalizedItems) {
-            insertItem.run(
-              randomUUID(),
-              id,
-              item.productId,
-              item.quantity,
-              item.price,
-              item.taxRate,
-              item.discount,
-            )
-          }
-        }
-      }
-
-      for (const quote of legacyQuotes) {
-        const id = safeString(quote.id, '', 120)
-        if (!id) continue
-        const customerId = findOrCreateCustomer(quote, id)
-        const legacyStatus = safeString(quote.status).toUpperCase()
-        const status = ['SENT', 'APPROVED', 'REJECTED'].includes(legacyStatus)
-          ? 'Responded'
-          : legacyStatus === 'IN_REVIEW'
-            ? 'In Progress'
-            : legacyStatus === 'COMPLETED'
-              ? 'Closed'
-              : 'New'
-        const inserted = db.prepare(`
-          INSERT OR IGNORE INTO enquiries (id, customer_id, category, subject, description, status)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(
-          id,
-          customerId,
-          safeString(quote.service, 'Quote request', 100),
-          `Quotation ${id}`,
-          safeString(quote.notes, 'Imported quotation from the previous browser portal.'),
-          status,
-        )
-        result.enquiries += inserted.changes
-      }
-
-      const legacyTicketStatuses = {
-        ASSIGNED: 'Open',
-        NEW: 'Open',
-        IN_PROGRESS: 'In Progress',
-        WAITING_FOR_CUSTOMER: 'Pending',
-        RESOLVED: 'Resolved',
-        CLOSED: 'Closed',
-      }
-      for (const ticket of legacyTickets) {
-        const id = safeString(ticket.ticketNo || ticket.id, '', 120)
-        if (!id) continue
-        const customerId = findOrCreateCustomer(ticket, id)
-        const rawPriority = safeString(ticket.priority, 'Medium', 20).toLowerCase()
-        const priority = allowedPriorities.find(
-          (value) => value.toLowerCase() === rawPriority,
-        ) || 'Medium'
-        const status =
-          legacyTicketStatuses[safeString(ticket.status).toUpperCase()] || 'Open'
-        const assigned = safeString(ticket.assignedTo, '', 254).toLowerCase()
-        const assignedEmployee = db
-          .prepare('SELECT email FROM employees WHERE email = ?')
-          .get(assigned)?.email || null
-        const inserted = db.prepare(`
-          INSERT OR IGNORE INTO tickets
-            (id, customer_id, category, subject, description, priority, assigned_employee, status)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          id,
-          customerId,
-          safeString(ticket.serviceType, 'Other', 100),
-          safeString(ticket.issue, 'Imported support ticket', 200),
-          safeString(ticket.description, 'Imported from the previous browser portal.'),
-          priority,
-          assignedEmployee,
-          status,
-        )
-        if (inserted.changes) {
-          db.prepare(`
-            INSERT INTO ticket_history (id, ticket_id, employee_email, status, response)
-            VALUES (?, ?, ?, ?, ?)
-          `).run(
-            randomUUID(),
-            id,
-            'Legacy import',
-            status,
-            safeString(ticket.response, 'Imported from the previous browser portal.'),
-          )
-          result.tickets += 1
-        }
-      }
-      return result
+    const count = async (query) => Number((await db.get(query)).count)
+    const [totalOrders, pendingOrders, openTickets, resolvedTickets, newEnquiries] =
+      await Promise.all([
+        count('SELECT COUNT(*) AS count FROM orders'),
+        count("SELECT COUNT(*) AS count FROM orders WHERE status IN ('NEW', 'PROCESSING')"),
+        count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Open', 'In Progress', 'Pending')"),
+        count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Resolved', 'Closed')"),
+        count("SELECT COUNT(*) AS count FROM enquiries WHERE status = 'New'"),
+      ])
+    response.json({
+      totalOrders,
+      pendingOrders,
+      openTickets,
+      resolvedTickets,
+      newEnquiries,
     })
-    response.json(imported)
   } catch (error) {
     next(error)
   }
 })
+
+app.post(
+  '/api/management/import-browser-data',
+  requireAdmin,
+  async (request, response, next) => {
+    try {
+      const legacy = request.body
+      if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) {
+        throw Object.assign(new Error('The saved browser records are invalid.'), {
+          status: 400,
+        })
+      }
+      const legacyOrders = legacy.orders || []
+      const legacyTickets = legacy.tickets || []
+      const legacyQuotes = legacy.quotations || []
+      if (
+        !Array.isArray(legacyOrders) ||
+        !Array.isArray(legacyTickets) ||
+        !Array.isArray(legacyQuotes) ||
+        [...legacyOrders, ...legacyTickets, ...legacyQuotes].some(
+          (record) => !record || typeof record !== 'object' || Array.isArray(record),
+        ) ||
+        legacyOrders.length > 500 ||
+        legacyTickets.length > 500 ||
+        legacyQuotes.length > 500
+      ) {
+        throw Object.assign(
+          new Error('The saved browser records are invalid or exceed the import limit.'),
+          { status: 400 },
+        )
+      }
+
+      const safeString = (value, fallback = '', limit = 4000) =>
+        typeof value === 'string' ? value.trim().slice(0, limit) : fallback
+      const imported = await db.transaction(async (tx) => {
+        const result = { orders: 0, tickets: 0, enquiries: 0 }
+        const findOrCreateCustomer = (record, recordId) => {
+          const name = safeString(
+            record.customerName || record.customer,
+            'Unknown customer',
+            120,
+          )
+          const email =
+            safeString(record.email, '', 254).toLowerCase() ||
+            `legacy-${recordId.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 80)}@migrated.invalid`
+          return upsertCustomer(tx, {
+            customerName: name,
+            companyName: safeString(record.company || record.companyName, '', 160),
+            email,
+            phone: safeString(record.phone, 'Not provided', 30),
+          })
+        }
+
+        for (const order of legacyOrders) {
+          const id = safeString(order.orderId || order.id, '', 120)
+          if (!id) continue
+          const customerId = await findOrCreateCustomer(order, id)
+          const legacyItems = Array.isArray(order.items)
+            ? order.items.slice(0, 50)
+            : []
+          if (
+            legacyItems.some(
+              (item) => !item || typeof item !== 'object' || Array.isArray(item),
+            )
+          ) {
+            throw Object.assign(
+              new Error(`Saved order ${id} contains invalid items.`),
+              { status: 400 },
+            )
+          }
+          let subtotal = 0
+          let tax = 0
+          let discount = 0
+          const normalizedItems = []
+          for (const item of legacyItems) {
+            const sku = safeString(item.code || item.sku, '', 120)
+            const name = safeString(item.name, 'Migrated product', 180)
+            const price = Number(item.unitPrice)
+            const quantity = Number(item.qty || item.quantity)
+            const taxRate = Number(item.taxRate) || 0
+            const itemDiscount = Number(item.discount) || 0
+            if (
+              !sku ||
+              !Number.isFinite(price) ||
+              price < 0 ||
+              !Number.isInteger(quantity) ||
+              quantity < 1 ||
+              quantity > 999 ||
+              !Number.isFinite(taxRate) ||
+              taxRate < 0
+            ) {
+              throw Object.assign(
+                new Error(`Saved order ${id} contains an invalid product line item.`),
+                { status: 400 },
+              )
+            }
+            let product = await tx.get('SELECT id FROM products WHERE sku = ?', [sku])
+            if (!product) {
+              const productId = randomUUID()
+              await tx.run(
+                `INSERT INTO products
+                  (id, name, brand, sku, price, tax_percentage, warranty_period)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  productId,
+                  name,
+                  safeString(item.brand, 'Unspecified', 100),
+                  sku,
+                  price,
+                  taxRate,
+                  item.warrantyYears ? `${item.warrantyYears} years` : '',
+                ],
+              )
+              product = { id: productId }
+            }
+            const base = price * quantity
+            const taxable = Math.max(0, base - itemDiscount)
+            subtotal += base
+            tax += Math.round((taxable * taxRate) / 100)
+            discount += itemDiscount
+            normalizedItems.push({
+              productId: product.id,
+              price,
+              quantity,
+              taxRate,
+              discount: itemDiscount,
+              warranty: item.warrantyYears ? `${item.warrantyYears} years` : '',
+            })
+          }
+          const orderStatus = allowedOrderStatuses.includes(order.status)
+            ? order.status
+            : 'NEW'
+          const serviceName = safeString(order.service, '', 180)
+          const service = serviceName
+            ? await tx.get(
+                'SELECT id FROM services WHERE name = ? COLLATE NOCASE',
+                [serviceName],
+              )
+            : null
+          const total = Number.isFinite(Number(order.total))
+            ? Number(order.total)
+            : Math.max(0, subtotal - discount + tax)
+          const assigned = safeString(order.assignedTo, '', 254).toLowerCase()
+          const assignedEmployee =
+            (await tx.get('SELECT email FROM employees WHERE email = ?', [assigned]))
+              ?.email || null
+          const legacyNotes = [
+            safeString(order.notes, '', 3500),
+            assigned && !assignedEmployee ? `Legacy assignee: ${assigned}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+          const inserted = await tx.run(
+            `INSERT OR IGNORE INTO orders
+              (id, customer_id, service_id, status, assigned_employee, payment_terms,
+               expected_delivery, delivery_address, warranty_details, tracking_id,
+               notes, subtotal, tax, discount, total_amount)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              id,
+              customerId,
+              service?.id || null,
+              orderStatus,
+              assignedEmployee,
+              safeString(order.paymentTerm, '', 100),
+              safeString(order.expectedDelivery, '', 30) || null,
+              safeString(order.deliveryAddress, '', 1000),
+              normalizedItems.map((item) => item.warranty).filter(Boolean).join('; '),
+              safeString(order.trackingId || order.courierNo, '', 160),
+              legacyNotes,
+              subtotal,
+              tax,
+              discount,
+              Math.max(0, total),
+            ],
+          )
+          if (inserted.changes) {
+            result.orders += 1
+            await tx.run('UPDATE customers SET address = ? WHERE id = ?', [
+              safeString(order.address, '', 1000),
+              customerId,
+            ])
+            for (const item of normalizedItems) {
+              await tx.run(
+                `INSERT INTO order_items (id, order_id, product_id, quantity, price, tax_percentage, discount)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  randomUUID(),
+                  id,
+                  item.productId,
+                  item.quantity,
+                  item.price,
+                  item.taxRate,
+                  item.discount,
+                ],
+              )
+            }
+          }
+        }
+
+        for (const quote of legacyQuotes) {
+          const id = safeString(quote.id, '', 120)
+          if (!id) continue
+          const customerId = await findOrCreateCustomer(quote, id)
+          const legacyStatus = safeString(quote.status).toUpperCase()
+          const status = ['SENT', 'APPROVED', 'REJECTED'].includes(legacyStatus)
+            ? 'Responded'
+            : legacyStatus === 'IN_REVIEW'
+              ? 'In Progress'
+              : legacyStatus === 'COMPLETED'
+                ? 'Closed'
+                : 'New'
+          const inserted = await tx.run(
+            `INSERT OR IGNORE INTO enquiries (id, customer_id, category, subject, description, status)
+            VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+              id,
+              customerId,
+              safeString(quote.service, 'Quote request', 100),
+              `Quotation ${id}`,
+              safeString(quote.notes, 'Imported quotation from the previous browser portal.'),
+              status,
+            ],
+          )
+          result.enquiries += inserted.changes
+        }
+
+        const legacyTicketStatuses = {
+          ASSIGNED: 'Open',
+          NEW: 'Open',
+          IN_PROGRESS: 'In Progress',
+          WAITING_FOR_CUSTOMER: 'Pending',
+          RESOLVED: 'Resolved',
+          CLOSED: 'Closed',
+        }
+        for (const ticket of legacyTickets) {
+          const id = safeString(ticket.ticketNo || ticket.id, '', 120)
+          if (!id) continue
+          const customerId = await findOrCreateCustomer(ticket, id)
+          const rawPriority = safeString(ticket.priority, 'Medium', 20).toLowerCase()
+          const priority =
+            allowedPriorities.find((value) => value.toLowerCase() === rawPriority) ||
+            'Medium'
+          const status =
+            legacyTicketStatuses[safeString(ticket.status).toUpperCase()] || 'Open'
+          const assigned = safeString(ticket.assignedTo, '', 254).toLowerCase()
+          const assignedEmployee =
+            (await tx.get('SELECT email FROM employees WHERE email = ?', [assigned]))
+              ?.email || null
+          const inserted = await tx.run(
+            `INSERT OR IGNORE INTO tickets
+              (id, customer_id, category, subject, description, priority, assigned_employee, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              id,
+              customerId,
+              safeString(ticket.serviceType, 'Other', 100),
+              safeString(ticket.issue, 'Imported support ticket', 200),
+              safeString(ticket.description, 'Imported from the previous browser portal.'),
+              priority,
+              assignedEmployee,
+              status,
+            ],
+          )
+          if (inserted.changes) {
+            await tx.run(
+              `INSERT INTO ticket_history (id, ticket_id, employee_email, status, response)
+              VALUES (?, ?, ?, ?, ?)`,
+              [
+                randomUUID(),
+                id,
+                'Legacy import',
+                status,
+                safeString(ticket.response, 'Imported from the previous browser portal.'),
+              ],
+            )
+            result.tickets += 1
+          }
+        }
+        return result
+      })
+      response.json(imported)
+    } catch (error) {
+      next(error)
+    }
+  },
+)
 
 const collectionQueries = {
   tickets: `
@@ -1232,29 +1451,31 @@ const collectionQueries = {
   `,
 }
 
-app.get('/api/management/employees', requireEmployee, requireAdmin, (_request, response) => {
-  response.json(
-    db.prepare(`
-      SELECT e.id, e.name, e.email, e.role, e.is_active = 1 AS isActive,
-        EXISTS (
-          SELECT 1 FROM employee_credentials c
-          WHERE c.employee_email = e.email
-        ) AS hasPassword,
-        e.created_at AS createdAt, e.created_by_admin_id AS createdByAdminId,
-        creator.name AS createdByName
-      FROM employees e
-      LEFT JOIN employees creator ON creator.id = e.created_by_admin_id
-      ORDER BY e.created_at, e.rowid
-    `).all(),
-  )
+app.get('/api/management/employees', requireAdmin, async (_request, response, next) => {
+  try {
+    response.json(
+      await db.all(`
+        SELECT e.id, e.name, e.email, e.role, e.is_active = 1 AS isActive,
+          EXISTS (
+            SELECT 1 FROM employee_credentials c
+            WHERE c.employee_email = e.email
+          ) AS hasPassword,
+          e.created_at AS createdAt, e.created_by_admin_id AS createdByAdminId,
+          creator.name AS createdByName
+        FROM employees e
+        LEFT JOIN employees creator ON creator.id = e.created_by_admin_id
+        ORDER BY e.created_at, e.rowid
+      `),
+    )
+  } catch (error) {
+    next(error)
+  }
 })
 
 app.post(
   '/api/management/employees',
-  requireEmployee,
   requireAdmin,
-  requireSameOrigin,
-  (request, response, next) => {
+  async (request, response, next) => {
     try {
       const name = text(request.body?.name, 'Name', 120)
       const email = emailAddress(request.body?.email)
@@ -1262,7 +1483,7 @@ app.post(
       if (role !== 'Admin' && role !== 'Employee') {
         throw Object.assign(new Error('Choose Admin or Employee as the role.'), { status: 400 })
       }
-      if (db.prepare('SELECT 1 FROM employees WHERE email = ?').get(email)) {
+      if (await db.get('SELECT 1 AS ok FROM employees WHERE email = ?', [email])) {
         response.status(409).json({ error: 'An account already exists for that email address.' })
         return
       }
@@ -1270,30 +1491,29 @@ app.post(
       const id = randomUUID()
       const authSubject = `local:${id}`
       const adminId = request.session.employee.id
-      db.exec('BEGIN IMMEDIATE')
-      try {
-        db.prepare(`
-          INSERT INTO employees
+      const { employee, token } = await db.transaction(async (tx) => {
+        await tx.run(
+          `INSERT INTO employees
             (id, auth_subject, name, email, role, is_active, created_by_admin_id)
-          VALUES (?, ?, ?, ?, ?, 0, ?)
-        `).run(id, authSubject, name, email, role, adminId)
-        const token = createPasswordSetupToken(db, email, adminId, 'invite')
-        db.exec('COMMIT')
-        response.status(201).json({
-          employee: db.prepare(`
-            SELECT id, name, email, role, is_active = 1 AS isActive,
-              0 AS hasPassword, created_at AS createdAt,
-              created_by_admin_id AS createdByAdminId
-            FROM employees WHERE id = ?
-          `).get(id),
-          setupUrl: `${appOrigin}/?setup=${encodeURIComponent(token)}`,
-        })
-      } catch (error) {
-        db.exec('ROLLBACK')
-        throw error
-      }
+          VALUES (?, ?, ?, ?, ?, 0, ?)`,
+          [id, authSubject, name, email, role, adminId],
+        )
+        const setupToken = await createPasswordSetupToken(tx, email, adminId, 'invite')
+        const created = await tx.get(
+          `SELECT id, name, email, role, is_active = 1 AS isActive,
+            0 AS hasPassword, created_at AS createdAt,
+            created_by_admin_id AS createdByAdminId
+          FROM employees WHERE id = ?`,
+          [id],
+        )
+        return { employee: created, token: setupToken }
+      })
+      response.status(201).json({
+        employee,
+        setupUrl: `${appPublicUrl}/?setup=${encodeURIComponent(token)}`,
+      })
     } catch (error) {
-      if (error.code?.includes('CONSTRAINT')) {
+      if (error.code?.includes('CONSTRAINT') || String(error.message).includes('UNIQUE')) {
         response.status(409).json({ error: 'An account already exists for that email address.' })
         return
       }
@@ -1304,10 +1524,8 @@ app.post(
 
 app.patch(
   '/api/management/employees/:id',
-  requireEmployee,
   requireAdmin,
-  requireSameOrigin,
-  (request, response, next) => {
+  async (request, response, next) => {
     try {
       const id = text(request.params.id, 'User ID', 80)
       const name = text(request.body?.name, 'Name', 120)
@@ -1320,59 +1538,57 @@ app.patch(
       if (typeof isActive !== 'boolean') {
         throw Object.assign(new Error('Choose whether the account is active.'), { status: 400 })
       }
-      db.exec('BEGIN IMMEDIATE')
-      try {
-        const existing = db.prepare(`
-          SELECT id, email, role, is_active AS isActive FROM employees WHERE id = ?
-        `).get(id)
-        if (!existing) {
-          db.exec('ROLLBACK')
-          response.status(404).json({ error: 'Employee account was not found.' })
-          return
-        }
+      const outcome = await db.transaction(async (tx) => {
+        const existing = await tx.get(
+          'SELECT id, email, role, is_active AS isActive FROM employees WHERE id = ?',
+          [id],
+        )
+        if (!existing) return { status: 404, error: 'Employee account was not found.' }
         const retainsAdmin = role === 'Admin' && isActive
-        if (!retainsAdmin && existing.role === 'Admin' && existing.isActive === 1) {
-          const otherActiveAdmin = db.prepare(`
-            SELECT 1 FROM employees
-            WHERE role = 'Admin' AND is_active = 1 AND id <> ? LIMIT 1
-          `).get(id)
+        if (!retainsAdmin && existing.role === 'Admin' && Number(existing.isActive) === 1) {
+          const otherActiveAdmin = await tx.get(
+            `SELECT 1 AS ok FROM employees
+            WHERE role = 'Admin' AND is_active = 1 AND id <> ? LIMIT 1`,
+            [id],
+          )
           if (!otherActiveAdmin) {
-            db.exec('ROLLBACK')
-            response.status(409).json({ error: 'Keep at least one active administrator account.' })
-            return
+            return { status: 409, error: 'Keep at least one active administrator account.' }
           }
         }
-        db.prepare(`
-          UPDATE employees
+        await tx.run(
+          `UPDATE employees
           SET name = ?, email = ?, role = ?, is_active = ?,
             auth_subject = CASE WHEN auth_subject LIKE 'local:%'
               THEN 'local:' || ? ELSE auth_subject END,
             updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `).run(name, email, role, isActive ? 1 : 0, email, id)
+          WHERE id = ?`,
+          [name, email, role, isActive ? 1 : 0, email, id],
+        )
         if (!isActive) {
-          db.prepare(
+          await tx.run(
             'DELETE FROM employee_password_setup_tokens WHERE employee_email = ?',
-          ).run(email)
+            [email],
+          )
         }
-        db.exec('COMMIT')
-      } catch (error) {
-        db.exec('ROLLBACK')
-        throw error
-      }
-      response.json(
-        db.prepare(`
-          SELECT id, name, email, role, is_active = 1 AS isActive,
+        const updated = await tx.get(
+          `SELECT id, name, email, role, is_active = 1 AS isActive,
             EXISTS (
               SELECT 1 FROM employee_credentials c
               WHERE c.employee_email = employees.email
             ) AS hasPassword,
             created_at AS createdAt, created_by_admin_id AS createdByAdminId
-          FROM employees WHERE id = ?
-        `).get(id),
-      )
+          FROM employees WHERE id = ?`,
+          [id],
+        )
+        return { status: 200, employee: updated }
+      })
+      if (outcome.status !== 200) {
+        response.status(outcome.status).json({ error: outcome.error })
+        return
+      }
+      response.json(outcome.employee)
     } catch (error) {
-      if (error.code?.includes('CONSTRAINT')) {
+      if (error.code?.includes('CONSTRAINT') || String(error.message).includes('UNIQUE')) {
         response.status(409).json({ error: 'An account already exists for that email address.' })
         return
       }
@@ -1383,41 +1599,29 @@ app.patch(
 
 app.post(
   '/api/management/employees/:id/password-reset',
-  requireEmployee,
   requireAdmin,
-  requireSameOrigin,
-  (request, response, next) => {
+  async (request, response, next) => {
     try {
       const id = text(request.params.id, 'User ID', 80)
-      const employee = db.prepare(`
-        SELECT e.email,
+      const employee = await db.get(
+        `SELECT e.email,
           EXISTS (
             SELECT 1 FROM employee_credentials c
             WHERE c.employee_email = e.email
           ) AS hasPassword
-        FROM employees e WHERE e.id = ?
-      `).get(id)
+        FROM employees e WHERE e.id = ?`,
+        [id],
+      )
       if (!employee) {
         response.status(404).json({ error: 'Employee account was not found.' })
         return
       }
-      const purpose = employee.hasPassword ? 'reset' : 'invite'
-      db.exec('BEGIN IMMEDIATE')
-      let token
-      try {
-        token = createPasswordSetupToken(
-          db,
-          employee.email,
-          request.session.employee.id,
-          purpose,
-        )
-        db.exec('COMMIT')
-      } catch (error) {
-        db.exec('ROLLBACK')
-        throw error
-      }
+      const purpose = Number(employee.hasPassword) === 1 ? 'reset' : 'invite'
+      const token = await db.transaction(async (tx) =>
+        createPasswordSetupToken(tx, employee.email, request.session.employee.id, purpose),
+      )
       response.json({
-        setupUrl: `${appOrigin}/?setup=${encodeURIComponent(token)}`,
+        setupUrl: `${appPublicUrl}/?setup=${encodeURIComponent(token)}`,
       })
     } catch (error) {
       next(error)
@@ -1425,14 +1629,14 @@ app.post(
   },
 )
 
-app.get('/api/management/:collection', requireEmployee, (request, response, next) => {
+app.get('/api/management/:collection', async (request, response, next) => {
   const query = collectionQueries[request.params.collection]
   if (!query) {
     response.status(404).json({ error: 'Management collection was not found.' })
     return
   }
   try {
-    const rows = db.prepare(query).all()
+    const rows = await db.all(query)
     const search = String(request.query.q || '').trim().toLowerCase()
     response.json(
       search
@@ -1448,24 +1652,67 @@ app.get('/api/management/:collection', requireEmployee, (request, response, next
   }
 })
 
-app.get('/api/management/tickets/:id/history', requireEmployee, (request, response) => {
-  response.json(
-    db.prepare(`
-      SELECT employee_email AS employeeEmail, status, response, created_at AS createdAt
-      FROM ticket_history WHERE ticket_id = ? ORDER BY created_at
-    `).all(request.params.id),
-  )
+app.get('/api/management/tickets/:id/history', async (request, response, next) => {
+  try {
+    response.json(
+      await db.all(
+        `SELECT employee_email AS employeeEmail, status, response, created_at AS createdAt
+        FROM ticket_history WHERE ticket_id = ? ORDER BY created_at`,
+        [request.params.id],
+      ),
+    )
+  } catch (error) {
+    next(error)
+  }
 })
 
-app.get('/api/management/tickets/:id/attachment', requireEmployee, async (request, response, next) => {
+app.get('/api/management/tickets/:id/attachment', async (request, response, next) => {
   try {
-    const row = db
-      .prepare('SELECT attachment_name, attachment_path FROM tickets WHERE id = ?')
-      .get(request.params.id)
-    if (!row?.attachment_path || !row.attachment_name) {
+    const row = await db.get(
+      'SELECT attachment_name, attachment_path, attachment_url FROM tickets WHERE id = ?',
+      [request.params.id],
+    )
+    if (!row?.attachment_name || (!row.attachment_url && !row.attachment_path)) {
       response.status(404).json({ error: 'No attachment is available for this ticket.' })
       return
     }
+
+    if (row.attachment_url) {
+      const safeName = row.attachment_name.replace(/["\r\n]/g, '')
+      if (blobToken) {
+        const blobResult = await getBlob(row.attachment_url, {
+          access: blobAccess,
+          token: blobToken,
+        })
+        if (!blobResult || blobResult.statusCode === 404 || !blobResult.stream) {
+          response.status(404).json({ error: 'Attachment file was not found.' })
+          return
+        }
+        response.setHeader(
+          'Content-Type',
+          blobResult.blob.contentType || 'application/octet-stream',
+        )
+        response.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${safeName}"`,
+        )
+        Readable.fromWeb(blobResult.stream).pipe(response)
+        return
+      }
+      const fetched = await fetch(row.attachment_url)
+      if (!fetched.ok || !fetched.body) {
+        response.status(404).json({ error: 'Attachment file was not found.' })
+        return
+      }
+      response.setHeader(
+        'Content-Type',
+        fetched.headers.get('content-type') || 'application/octet-stream',
+      )
+      response.setHeader('Content-Disposition', `attachment; filename="${safeName}"`)
+      Readable.fromWeb(fetched.body).pipe(response)
+      return
+    }
+
     const resolvedPath = path.resolve(row.attachment_path)
     if (!resolvedPath.startsWith(`${uploadDirectory}${path.sep}`)) {
       throw new Error('Ticket attachment path is outside the attachment storage directory.')
@@ -1479,13 +1726,13 @@ app.get('/api/management/tickets/:id/attachment', requireEmployee, async (reques
   }
 })
 
-app.put('/api/management/tickets/:id', requireEmployee, requireSameOrigin, (request, response, next) => {
+app.put('/api/management/tickets/:id', async (request, response, next) => {
   try {
     const status = text(request.body.status, 'Ticket status', 30)
     if (!allowedTicketStatuses.includes(status)) {
       throw Object.assign(new Error('Choose a valid ticket status.'), { status: 400 })
     }
-    const assignedEmployee = employeeAssignment(request.body.assignedEmployee)
+    const assignedEmployee = await employeeAssignment(request.body.assignedEmployee)
     const responseText =
       typeof request.body.response === 'string'
         ? request.body.response.trim().slice(0, 4000)
@@ -1494,108 +1741,175 @@ app.put('/api/management/tickets/:id', requireEmployee, requireSameOrigin, (requ
       typeof request.body.resolutionNotes === 'string'
         ? request.body.resolutionNotes.trim().slice(0, 4000)
         : ''
-    const result = transaction(() => {
-      const update = db.prepare(`
-        UPDATE tickets SET status = ?, assigned_employee = ?, resolution_notes = ?,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(status, assignedEmployee || null, resolutionNotes, request.params.id)
-      if (!update.changes) return false
-      db.prepare(`
-        INSERT INTO ticket_history (id, ticket_id, employee_email, status, response)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(
-        randomUUID(),
-        request.params.id,
-        request.session.employee.email,
-        status,
-        responseText,
+    const result = await db.transaction(async (tx) => {
+      const existing = await tx.get(
+        `SELECT t.assigned_employee AS assignedEmployee, t.category, t.subject, t.priority,
+          c.name AS customerName, c.email
+        FROM tickets t
+        JOIN customers c ON c.id = t.customer_id
+        WHERE t.id = ?`,
+        [request.params.id],
       )
-      return true
+      if (!existing) return null
+      const update = await tx.run(
+        `UPDATE tickets SET status = ?, assigned_employee = ?, resolution_notes = ?,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?`,
+        [status, assignedEmployee || null, resolutionNotes, request.params.id],
+      )
+      if (!update.changes) return null
+      await tx.run(
+        `INSERT INTO ticket_history (id, ticket_id, employee_email, status, response)
+        VALUES (?, ?, ?, ?, ?)`,
+        [
+          randomUUID(),
+          request.params.id,
+          request.session.employee.email,
+          status,
+          responseText,
+        ],
+      )
+      return {
+        previousAssignee: existing.assignedEmployee?.toLowerCase() || null,
+        record: {
+          id: request.params.id,
+          status,
+          priority: existing.priority,
+          category: existing.category,
+          subject: existing.subject,
+          customerName: existing.customerName,
+          email: existing.email,
+        },
+      }
     })
     if (!result) {
       response.status(404).json({ error: 'Ticket was not found.' })
       return
     }
-    response.json({ status })
+    let emailSent = null
+    if (assignedEmployee && assignedEmployee !== result.previousAssignee) {
+      const assignee = await db.get(
+        'SELECT name FROM employees WHERE email = ?',
+        [assignedEmployee],
+      )
+      emailSent = await sendAssignmentEmail({
+        to: assignedEmployee,
+        employeeName: assignee?.name || '',
+        type: 'ticket',
+        record: result.record,
+      })
+    }
+    response.json({ status, emailSent })
   } catch (error) {
     next(error)
   }
 })
 
-app.put('/api/management/orders/:id', requireEmployee, requireSameOrigin, (request, response, next) => {
+app.put('/api/management/orders/:id', async (request, response, next) => {
   try {
     const status = text(request.body.status, 'Order status', 30)
     if (!allowedOrderStatuses.includes(status)) {
       throw Object.assign(new Error('Choose a valid order status.'), { status: 400 })
     }
-    const assignedEmployee = employeeAssignment(request.body.assignedEmployee)
+    const assignedEmployee = await employeeAssignment(request.body.assignedEmployee)
     const trackingId =
       typeof request.body.trackingId === 'string'
         ? request.body.trackingId.trim().slice(0, 160)
         : ''
-    const updated = transaction(() => {
-      const order = db.prepare(`
-        SELECT status, stock_deducted AS stockDeducted
-        FROM orders WHERE id = ?
-      `).get(request.params.id)
-      if (!order) return false
+    const updated = await db.transaction(async (tx) => {
+      const order = await tx.get(
+        `SELECT o.status, o.stock_deducted AS stockDeducted,
+          o.assigned_employee AS assignedEmployee, o.delivery_address AS deliveryAddress,
+          c.name AS customerName, c.email
+        FROM orders o
+        JOIN customers c ON c.id = o.customer_id
+        WHERE o.id = ?`,
+        [request.params.id],
+      )
+      if (!order) return null
 
-      let stockDeducted = order.stockDeducted === 1
+      let stockDeducted = Number(order.stockDeducted) === 1
       const statusChanged = status !== order.status
       const returnsToPending =
         order.status === 'PROCESSING' && ['NEW', 'CANCELLED'].includes(status)
 
       if (statusChanged && status === 'PROCESSING' && !stockDeducted) {
-        stockDeducted = adjustOrderStock(request.params.id, -1)
+        stockDeducted = await adjustOrderStock(tx, request.params.id, -1)
       } else if (
         statusChanged &&
         ['SHIPPED', 'COMPLETED'].includes(status) &&
         !stockDeducted
       ) {
         throw Object.assign(
-          new Error('Move the order to PROCESSING to reserve stock before shipping or completing it.'),
+          new Error(
+            'Move the order to PROCESSING to reserve stock before shipping or completing it.',
+          ),
           { status: 409 },
         )
       } else if (statusChanged && stockDeducted && returnsToPending) {
-        adjustOrderStock(request.params.id, 1)
+        await adjustOrderStock(tx, request.params.id, 1)
         stockDeducted = false
       }
 
-      db.prepare(`
-        UPDATE orders SET status = ?, assigned_employee = ?, tracking_id = ?,
+      await tx.run(
+        `UPDATE orders SET status = ?, assigned_employee = ?, tracking_id = ?,
           stock_deducted = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `).run(
-        status,
-        assignedEmployee || null,
-        trackingId,
-        stockDeducted ? 1 : 0,
-        request.params.id,
+        WHERE id = ?`,
+        [
+          status,
+          assignedEmployee || null,
+          trackingId,
+          stockDeducted ? 1 : 0,
+          request.params.id,
+        ],
       )
-      return true
+      return {
+        previousAssignee: order.assignedEmployee?.toLowerCase() || null,
+        record: {
+          id: request.params.id,
+          status,
+          customerName: order.customerName,
+          email: order.email,
+          deliveryAddress: order.deliveryAddress,
+          trackingId,
+        },
+      }
     })
     if (!updated) {
       response.status(404).json({ error: 'Order was not found.' })
       return
     }
-    response.json({ status })
+    let emailSent = null
+    if (assignedEmployee && assignedEmployee !== updated.previousAssignee) {
+      const assignee = await db.get(
+        'SELECT name FROM employees WHERE email = ?',
+        [assignedEmployee],
+      )
+      emailSent = await sendAssignmentEmail({
+        to: assignedEmployee,
+        employeeName: assignee?.name || '',
+        type: 'order',
+        record: updated.record,
+      })
+    }
+    response.json({ status, emailSent })
   } catch (error) {
     next(error)
   }
 })
 
-app.put('/api/management/enquiries/:id', requireEmployee, requireSameOrigin, (request, response, next) => {
+app.put('/api/management/enquiries/:id', async (request, response, next) => {
   try {
     const status = text(request.body.status, 'Enquiry status', 40)
     const employeeRemarks =
       typeof request.body.employeeRemarks === 'string'
         ? request.body.employeeRemarks.trim().slice(0, 4000)
         : ''
-    const result = db.prepare(`
-      UPDATE enquiries SET status = ?, employee_remarks = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(status, employeeRemarks, request.params.id)
+    const result = await db.run(
+      `UPDATE enquiries SET status = ?, employee_remarks = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?`,
+      [status, employeeRemarks, request.params.id],
+    )
     if (!result.changes) {
       response.status(404).json({ error: 'Enquiry was not found.' })
       return
@@ -1606,7 +1920,7 @@ app.put('/api/management/enquiries/:id', requireEmployee, requireSameOrigin, (re
   }
 })
 
-app.post('/api/management/products', requireAdmin, (request, response, next) => {
+app.post('/api/management/products', requireAdmin, async (request, response, next) => {
   try {
     const product = {
       id: randomUUID(),
@@ -1636,24 +1950,25 @@ app.post('/api/management/products', requireAdmin, (request, response, next) => 
         status: 400,
       })
     }
-    db.prepare(`
-      INSERT INTO products
+    await db.run(
+      `INSERT INTO products
         (id, name, brand, model, sku, description, price, default_discount,
          tax_percentage, warranty_period, availability_status, quantity_on_hand)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      product.id,
-      product.name,
-      product.brand,
-      product.model,
-      product.sku,
-      product.description,
-      product.price,
-      product.defaultDiscount,
-      product.taxRate,
-      product.warrantyPeriod,
-      product.availabilityStatus,
-      product.quantityOnHand,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        product.id,
+        product.name,
+        product.brand,
+        product.model,
+        product.sku,
+        product.description,
+        product.price,
+        product.defaultDiscount,
+        product.taxRate,
+        product.warrantyPeriod,
+        product.availabilityStatus,
+        product.quantityOnHand,
+      ],
     )
     response.status(201).json(product)
   } catch (error) {
@@ -1661,7 +1976,7 @@ app.post('/api/management/products', requireAdmin, (request, response, next) => 
   }
 })
 
-app.put('/api/management/products/:id', requireAdmin, (request, response, next) => {
+app.put('/api/management/products/:id', requireAdmin, async (request, response, next) => {
   try {
     const price = Number(request.body.price)
     const defaultDiscount = Number(request.body.defaultDiscount || 0)
@@ -1682,24 +1997,25 @@ app.put('/api/management/products/:id', requireAdmin, (request, response, next) 
         status: 400,
       })
     }
-    const result = db.prepare(`
-      UPDATE products SET name = ?, brand = ?, model = ?, description = ?, price = ?,
+    const result = await db.run(
+      `UPDATE products SET name = ?, brand = ?, model = ?, description = ?, price = ?,
         default_discount = ?, tax_percentage = ?, warranty_period = ?, availability_status = ?,
         quantity_on_hand = ?,
         updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      text(request.body.name, 'Product name', 180),
-      text(request.body.brand, 'Brand', 100),
-      String(request.body.model || '').trim().slice(0, 120),
-      String(request.body.description || '').trim().slice(0, 4000),
-      price,
-      defaultDiscount,
-      taxRate,
-      String(request.body.warrantyPeriod || '').trim().slice(0, 120),
-      availabilityStatus,
-      quantityOnHand,
-      request.params.id,
+      WHERE id = ?`,
+      [
+        text(request.body.name, 'Product name', 180),
+        text(request.body.brand, 'Brand', 100),
+        String(request.body.model || '').trim().slice(0, 120),
+        String(request.body.description || '').trim().slice(0, 4000),
+        price,
+        defaultDiscount,
+        taxRate,
+        String(request.body.warrantyPeriod || '').trim().slice(0, 120),
+        availabilityStatus,
+        quantityOnHand,
+        request.params.id,
+      ],
     )
     if (!result.changes) {
       response.status(404).json({ error: 'Product was not found.' })
@@ -1711,24 +2027,33 @@ app.put('/api/management/products/:id', requireAdmin, (request, response, next) 
   }
 })
 
-app.delete('/api/management/products/:id', requireAdmin, (request, response, next) => {
+app.delete('/api/management/products/:id', requireAdmin, async (request, response, next) => {
   try {
-    const deleted = transaction(() => {
-      const product = db.prepare('SELECT id FROM products WHERE id = ?').get(request.params.id)
+    const deleted = await db.transaction(async (tx) => {
+      const product = await tx.get(
+        'SELECT id FROM products WHERE id = ?',
+        [request.params.id],
+      )
       if (!product) return false
 
-      const orderCount = db.prepare(`
-        SELECT COUNT(*) AS count
-        FROM order_items WHERE product_id = ?
-      `).get(request.params.id).count
+      const orderCount = Number(
+        (
+          await tx.get(
+            'SELECT COUNT(*) AS count FROM order_items WHERE product_id = ?',
+            [request.params.id],
+          )
+        ).count,
+      )
       if (orderCount > 0) {
         throw Object.assign(
-          new Error('This product is used by existing orders. Mark it Discontinued to keep order history.'),
+          new Error(
+            'This product is used by existing orders. Mark it Discontinued to keep order history.',
+          ),
           { status: 409 },
         )
       }
 
-      db.prepare('DELETE FROM products WHERE id = ?').run(request.params.id)
+      await tx.run('DELETE FROM products WHERE id = ?', [request.params.id])
       return true
     })
     if (!deleted) {
@@ -1741,7 +2066,7 @@ app.delete('/api/management/products/:id', requireAdmin, (request, response, nex
   }
 })
 
-app.post('/api/management/services', requireAdmin, (request, response, next) => {
+app.post('/api/management/services', requireAdmin, async (request, response, next) => {
   try {
     const service = {
       id: randomUUID(),
@@ -1763,16 +2088,17 @@ app.post('/api/management/services', requireAdmin, (request, response, next) => 
         status: 400,
       })
     }
-    db.prepare(`
-      INSERT INTO services (id, name, description, category, price, status)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(
-      service.id,
-      service.name,
-      service.description,
-      service.category,
-      service.price,
-      service.status,
+    await db.run(
+      `INSERT INTO services (id, name, description, category, price, status)
+      VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        service.id,
+        service.name,
+        service.description,
+        service.category,
+        service.price,
+        service.status,
+      ],
     )
     response.status(201).json(service)
   } catch (error) {
@@ -1780,7 +2106,7 @@ app.post('/api/management/services', requireAdmin, (request, response, next) => 
   }
 })
 
-app.put('/api/management/services/:id', requireAdmin, (request, response, next) => {
+app.put('/api/management/services/:id', requireAdmin, async (request, response, next) => {
   try {
     const price =
       request.body.price === '' || request.body.price == null
@@ -1795,17 +2121,18 @@ app.put('/api/management/services/:id', requireAdmin, (request, response, next) 
         status: 400,
       })
     }
-    const result = db.prepare(`
-      UPDATE services SET name = ?, description = ?, category = ?, price = ?,
+    const result = await db.run(
+      `UPDATE services SET name = ?, description = ?, category = ?, price = ?,
         status = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      text(request.body.name, 'Service name', 180),
-      String(request.body.description || '').trim().slice(0, 4000),
-      text(request.body.category, 'Service category', 100),
-      price,
-      status,
-      request.params.id,
+      WHERE id = ?`,
+      [
+        text(request.body.name, 'Service name', 180),
+        String(request.body.description || '').trim().slice(0, 4000),
+        text(request.body.category, 'Service category', 100),
+        price,
+        status,
+        request.params.id,
+      ],
     )
     if (!result.changes) {
       response.status(404).json({ error: 'Service was not found.' })
@@ -1821,7 +2148,7 @@ app.use('/api', (_request, response) => {
   response.status(404).json({ error: 'API endpoint was not found.' })
 })
 
-if (existsSync(buildDirectory)) {
+if (!isVercel && existsSync(buildDirectory)) {
   app.use(express.static(buildDirectory))
   app.use((request, response, next) => {
     if (request.method !== 'GET' || request.path.startsWith('/api/')) {
@@ -1840,7 +2167,12 @@ app.use((error, _request, response, next) => {
   if (error instanceof multer.MulterError) {
     response
       .status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400)
-      .json({ error: error.code === 'LIMIT_FILE_SIZE' ? 'Attachment must be 10 MB or smaller.' : error.message })
+      .json({
+        error:
+          error.code === 'LIMIT_FILE_SIZE'
+            ? `Attachment must be ${isVercel ? '4' : '10'} MB or smaller.`
+            : error.message,
+      })
     return
   }
   const status = Number(error.status) || 500
@@ -1853,13 +2185,22 @@ app.use((error, _request, response, next) => {
   })
 })
 
-app.listen(port, host, () => {
-  console.log(`S.S. Technologies API listening on ${host}:${port}`)
-  if (!db.prepare(`
-    SELECT 1 FROM employees e
-    JOIN employee_credentials c ON c.employee_email = e.email
-    WHERE e.is_active = 1 LIMIT 1
-  `).get()) {
-    console.warn('Employee sign-in is disabled until an active employee password is set.')
-  }
-})
+if (!isVercel) {
+  ensureInitialized()
+    .then(() => {
+      app.listen(port, host, () => {
+        console.log(`S.S. Technologies API listening on ${host}:${port}`)
+        if (localEmployeeAccounts.length === 0) {
+          console.warn(
+            'Employee sign-in is disabled until EMPLOYEE_ACCOUNTS_JSON or .employee-accounts.json is configured.',
+          )
+        }
+      })
+    })
+    .catch((error) => {
+      console.error('Failed to initialize portal database:', error)
+      process.exit(1)
+    })
+}
+
+export default app

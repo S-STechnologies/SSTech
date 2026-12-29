@@ -11,12 +11,14 @@ const emptySummary = {
   newEnquiries: 0,
 }
 
+const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+
 async function api(path, options = {}) {
   const headers = new Headers(options.headers)
   if (options.body && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json')
   }
-  const response = await fetch(`/api${path}`, {
+  const response = await fetch(`${apiBase}/api${path}`, {
     ...options,
     headers,
     credentials: 'same-origin',
@@ -27,6 +29,11 @@ async function api(path, options = {}) {
   try {
     data = JSON.parse(responseText)
   } catch {
+    if (response.status === 404) {
+      throw new Error(
+        'API endpoint not found (HTTP 404). Make sure the backend server is deployed and /api is routed to it.',
+      )
+    }
     if (response.status === 502) {
       throw new Error(
         'The API server is unavailable. Start it with npm run dev locally or check the hosting service.',
@@ -68,6 +75,7 @@ function App() {
   const [search, setSearch] = useState('')
   const [summary, setSummary] = useState(emptySummary)
   const [records, setRecords] = useState([])
+  const [employeeList, setEmployeeList] = useState([])
   const [editing, setEditing] = useState(null)
   const [ticketHistory, setTicketHistory] = useState([])
   const [formError, setFormError] = useState('')
@@ -104,6 +112,21 @@ function App() {
       cancelled = true
     }
   }, [])
+
+  useEffect(() => {
+    if (!employee || employee.role !== 'Admin') return
+    let cancelled = false
+    api('/management/employees')
+      .then((list) => {
+        if (!cancelled) setEmployeeList(list.filter((member) => member.isActive))
+      })
+      .catch(() => {
+        if (!cancelled) setEmployeeList([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [employee, managementUsers])
 
   useEffect(() => {
     if (!employee) return
@@ -317,6 +340,7 @@ function App() {
     try {
       await api('/auth/logout', { method: 'POST' })
       setEmployee(null)
+      setEmployeeList([])
       setSection('orders')
       setQueue('tickets')
     } catch (error) {
@@ -550,11 +574,16 @@ function App() {
                   status: data.status || 'Active',
                 }
     try {
-      await api(route.path, {
+      const saveResult = await api(route.path, {
         method: route.method,
         body: JSON.stringify(payload),
       })
       setEditing(null)
+      if (saveResult?.emailSent === true) {
+        setImportMessage('Assignment saved and notification email sent.')
+      } else if (saveResult?.emailSent === false) {
+        setImportMessage('Assignment saved, but the notification email could not be sent (check email settings).')
+      }
       if (type === 'products') {
         setProducts(await api('/products'))
       } else if (type === 'services') {
@@ -1055,16 +1084,38 @@ function App() {
             <p className="eyebrow">UPDATE RECORD</p>
             <h2>{editing.isNew ? `Add ${editing.type.slice(0, -1)}` : editing.data.subject || editing.data.name || editing.data.id}</h2>
             {editing.type === 'tickets' && <>
-              <div className="ticket-description"><strong>{editing.data.category} · {editing.data.customerName}</strong><p>{editing.data.description}</p>{editing.data.attachmentName && <a href={`/api/management/tickets/${encodeURIComponent(editing.key)}/attachment`}>Download {editing.data.attachmentName}</a>}</div>
+              <div className="ticket-description"><strong>{editing.data.category} · {editing.data.customerName}</strong><p>{editing.data.description}</p>{editing.data.attachmentName && <a href={`${apiBase}/api/management/tickets/${encodeURIComponent(editing.key)}/attachment`}>Download {editing.data.attachmentName}</a>}</div>
               <label className="field-label">Ticket status<select value={editing.data.status} onChange={(event) => setEditField('status', event.target.value)}>{['Open', 'In Progress', 'Pending', 'Resolved', 'Closed'].map((status) => <option key={status}>{status}</option>)}</select></label>
-              <label className="field-label">Assigned employee<input value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)} placeholder="Employee email" /></label>
+              <label className="field-label">Assigned employee
+                {employee?.role === 'Admin' && employeeList.length > 0 ? (
+                  <select value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)}>
+                    <option value="">Unassigned</option>
+                    {employeeList.map((member) => (
+                      <option key={member.email} value={member.email}>{member.name} ({member.email})</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)} placeholder="Employee email" />
+                )}
+              </label>
               <label className="field-label">Resolution notes<textarea rows="3" value={editing.data.resolutionNotes || ''} onChange={(event) => setEditField('resolutionNotes', event.target.value)} /></label>
               <label className="field-label">Employee response<textarea rows="3" value={editing.data.response || ''} onChange={(event) => setEditField('response', event.target.value)} placeholder="Add an update to the ticket history" /></label>
               {ticketHistory.length > 0 && <div className="ticket-history"><strong>Ticket history</strong>{ticketHistory.map((entry, index) => <p key={`${entry.createdAt}-${index}`}><span>{entry.status} · {entry.employeeEmail}</span><small>{entry.response}</small></p>)}</div>}
             </>}
             {editing.type === 'orders' && <>
               <label className="field-label">Order status<select value={editing.data.status} onChange={(event) => setEditField('status', event.target.value)}>{['NEW', 'PROCESSING', 'SHIPPED', 'COMPLETED', 'CANCELLED'].map((status) => <option key={status}>{status}</option>)}</select></label>
-              <label className="field-label">Assigned employee<input value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)} /></label>
+              <label className="field-label">Assigned employee
+                {employee?.role === 'Admin' && employeeList.length > 0 ? (
+                  <select value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)}>
+                    <option value="">Unassigned</option>
+                    {employeeList.map((member) => (
+                      <option key={member.email} value={member.email}>{member.name} ({member.email})</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)} placeholder="Employee email" />
+                )}
+              </label>
               <label className="field-label">Tracking ID<input value={editing.data.trackingId || ''} onChange={(event) => setEditField('trackingId', event.target.value)} /></label>
             </>}
             {editing.type === 'enquiries' && <>

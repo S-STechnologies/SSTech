@@ -1,69 +1,116 @@
 import assert from 'node:assert/strict'
-import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { createClient } from '@libsql/client'
 import {
   INITIAL_EMPLOYEES,
   hashEmployeePassword,
   seedEmployeeAccounts,
 } from './employeeAccounts.js'
 
-function createDatabase() {
-  const db = new DatabaseSync(':memory:')
-  db.exec(`
-    PRAGMA foreign_keys = ON;
-    CREATE TABLE employees (
-      id TEXT PRIMARY KEY,
-      auth_subject TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL COLLATE NOCASE UNIQUE,
-      role TEXT NOT NULL CHECK (role IN ('Admin', 'Employee')),
-      is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-      created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE employee_credentials (
-      employee_email TEXT PRIMARY KEY COLLATE NOCASE
-        REFERENCES employees(email) ON UPDATE CASCADE ON DELETE CASCADE,
-      password_salt TEXT NOT NULL,
-      password_hash TEXT NOT NULL,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE TABLE schema_migrations (
-      name TEXT PRIMARY KEY,
-      applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-  `)
-  return db
+function wrapClient(client) {
+  const makeExecutor = (target) => ({
+    async execute(sql, args = []) {
+      return target.execute({ sql, args })
+    },
+    async get(sql, args = []) {
+      const result = await target.execute({ sql, args })
+      return result.rows.length > 0 ? { ...result.rows[0] } : undefined
+    },
+    async all(sql, args = []) {
+      const result = await target.execute({ sql, args })
+      return result.rows.map((row) => ({ ...row }))
+    },
+    async run(sql, args = []) {
+      const result = await target.execute({ sql, args })
+      return { changes: Number(result.rowsAffected ?? 0) }
+    },
+  })
+  return {
+    ...makeExecutor(client),
+    async transaction(callback) {
+      const tx = await client.transaction('write')
+      try {
+        const result = await callback(makeExecutor(tx))
+        await tx.commit()
+        return result
+      } catch (error) {
+        await tx.rollback().catch(() => {})
+        throw error
+      } finally {
+        tx.close()
+      }
+    },
+    close() {
+      client.close()
+    },
+  }
 }
 
-test('initial account migration preserves stored hashes and is idempotent', () => {
-  const db = createDatabase()
+async function createDatabase() {
+  const client = createClient({ url: ':memory:' })
+  await client.batch(
+    [
+      `CREATE TABLE employees (
+        id TEXT PRIMARY KEY,
+        auth_subject TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        role TEXT NOT NULL CHECK (role IN ('Admin', 'Employee')),
+        is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+        created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE employee_credentials (
+        employee_email TEXT PRIMARY KEY COLLATE NOCASE
+          REFERENCES employees(email) ON UPDATE CASCADE ON DELETE CASCADE,
+        password_salt TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+      `CREATE TABLE schema_migrations (
+        name TEXT PRIMARY KEY,
+        applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )`,
+    ].map((sql) => ({ sql, args: [] })),
+    'write',
+  )
+  return wrapClient(client)
+}
+
+test('initial account migration preserves stored hashes and is idempotent', async () => {
+  const db = await createDatabase()
   try {
-    const insertEmployee = db.prepare(`
-      INSERT INTO employees (id, auth_subject, name, email, role)
-      VALUES (?, ?, ?, ?, ?)
-    `)
-    const insertCredential = db.prepare(`
-      INSERT INTO employee_credentials (employee_email, password_salt, password_hash)
-      VALUES (?, ?, ?)
-    `)
-    insertEmployee.run(
-      'existing-nilesh',
-      'existing-nilesh-subject',
-      'Old Nilesh name',
-      'nileshs@s-stechnologies.com',
-      'Admin',
+    await db.run(
+      `INSERT INTO employees (id, auth_subject, name, email, role)
+      VALUES (?, ?, ?, ?, ?)`,
+      [
+        'existing-nilesh',
+        'existing-nilesh-subject',
+        'Old Nilesh name',
+        'nileshs@s-stechnologies.com',
+        'Admin',
+      ],
     )
-    insertCredential.run('nileshs@s-stechnologies.com', 'kept-salt', 'kept-hash')
-    insertEmployee.run(
-      'existing-sachin',
-      'existing-sachin-subject',
-      'Sachin',
-      'sachin@s-stechnologies.com',
-      'Employee',
+    await db.run(
+      'INSERT INTO employee_credentials (employee_email, password_salt, password_hash) VALUES (?, ?, ?)',
+      ['nileshs@s-stechnologies.com', 'kept-salt', 'kept-hash'],
     )
-    insertCredential.run('sachin@s-stechnologies.com', 'sachin-salt', 'sachin-hash')
+    await db.run(
+      `INSERT INTO employees (id, auth_subject, name, email, role)
+      VALUES (?, ?, ?, ?, ?)`,
+      [
+        'existing-sachin',
+        'existing-sachin-subject',
+        'Sachin',
+        'sachin@s-stechnologies.com',
+        'Employee',
+      ],
+    )
+    await db.run(
+      'INSERT INTO employee_credentials (employee_email, password_salt, password_hash) VALUES (?, ?, ?)',
+      ['sachin@s-stechnologies.com', 'sachin-salt', 'sachin-hash'],
+    )
 
     const configuredAccounts = [
       {
@@ -85,63 +132,71 @@ test('initial account migration preserves stored hashes and is idempotent', () =
         role: 'Employee',
       },
     ]
-    seedEmployeeAccounts(db, configuredAccounts)
+    await seedEmployeeAccounts(db, configuredAccounts)
 
     assert.equal(INITIAL_EMPLOYEES.filter((user) => user.role === 'Admin').length, 8)
     assert.equal(INITIAL_EMPLOYEES.filter((user) => user.role === 'Employee').length, 4)
-    assert.equal(
-      db.prepare(`
-        SELECT COUNT(*) AS count FROM employees
-        WHERE email IN (${INITIAL_EMPLOYEES.map(() => '?').join(',')})
-      `).get(...INITIAL_EMPLOYEES.map((user) => user.email)).count,
-      12,
+    const countRow = await db.get(
+      `SELECT COUNT(*) AS count FROM employees
+      WHERE email IN (${INITIAL_EMPLOYEES.map(() => '?').join(',')})`,
+      INITIAL_EMPLOYEES.map((user) => user.email),
     )
-    const originalNileshHash = db.prepare(`
-      SELECT password_salt AS salt, password_hash AS hash
-      FROM employee_credentials WHERE employee_email = ?
-    `).get('nileshs@s-stechnologies.com')
+    assert.equal(Number(countRow.count), 12)
+
+    const originalNileshHash = await db.get(
+      `SELECT password_salt AS salt, password_hash AS hash
+      FROM employee_credentials WHERE employee_email = ?`,
+      ['nileshs@s-stechnologies.com'],
+    )
     assert.equal(originalNileshHash.salt, 'kept-salt')
     assert.equal(originalNileshHash.hash, 'kept-hash')
-    assert.equal(
-      db.prepare('SELECT role FROM employees WHERE email = ?')
-        .get('sachin@s-stechnologies.com').role,
-      'Admin',
+
+    const sachinRow = await db.get(
+      'SELECT role FROM employees WHERE email = ?',
+      ['sachin@s-stechnologies.com'],
     )
-    assert.equal(
-      db.prepare('SELECT is_active AS active FROM employees WHERE email = ?')
-        .get('accounts@s-stechnologies.com').active,
-      0,
+    assert.equal(sachinRow.role, 'Admin')
+
+    const accountsRow = await db.get(
+      'SELECT is_active AS active FROM employees WHERE email = ?',
+      ['accounts@s-stechnologies.com'],
     )
+    assert.equal(Number(accountsRow.active), 0)
+
     assert.equal(
-      db.prepare('SELECT 1 FROM employee_credentials WHERE employee_email = ?')
-        .get('accounts@s-stechnologies.com'),
+      await db.get(
+        'SELECT 1 AS ok FROM employee_credentials WHERE employee_email = ?',
+        ['accounts@s-stechnologies.com'],
+      ),
       undefined,
     )
-    const importedHash = db.prepare(`
-      SELECT password_salt AS salt, password_hash AS hash
-      FROM employee_credentials WHERE employee_email = ?
-    `).get('legacy@example.com')
+
+    const importedHash = await db.get(
+      `SELECT password_salt AS salt, password_hash AS hash
+      FROM employee_credentials WHERE employee_email = ?`,
+      ['legacy@example.com'],
+    )
     assert.equal(importedHash.salt.length, 32)
     assert.equal(importedHash.hash.length, 128)
 
-    seedEmployeeAccounts(db, [{
-      ...configuredAccounts[2],
-      password: 'changed-on-a-later-startup',
-    }])
-    assert.equal(
-      db.prepare('SELECT COUNT(*) AS count FROM employees').get().count,
-      13,
+    await seedEmployeeAccounts(db, [
+      { ...configuredAccounts[2], password: 'changed-on-a-later-startup' },
+    ])
+    assert.equal(Number((await db.get('SELECT COUNT(*) AS count FROM employees')).count), 13)
+
+    const preservedNileshHash = await db.get(
+      `SELECT password_salt AS salt, password_hash AS hash
+      FROM employee_credentials WHERE employee_email = ?`,
+      ['nileshs@s-stechnologies.com'],
     )
-    const preservedNileshHash = db.prepare(`
-      SELECT password_salt AS salt, password_hash AS hash
-      FROM employee_credentials WHERE employee_email = ?
-    `).get('nileshs@s-stechnologies.com')
     assert.equal(preservedNileshHash.salt, originalNileshHash.salt)
     assert.equal(preservedNileshHash.hash, originalNileshHash.hash)
-    const preservedLegacyHash = db.prepare(`
-      SELECT password_salt AS salt, password_hash AS hash
-      FROM employee_credentials WHERE employee_email = ?
-    `).get('legacy@example.com')
+
+    const preservedLegacyHash = await db.get(
+      `SELECT password_salt AS salt, password_hash AS hash
+      FROM employee_credentials WHERE employee_email = ?`,
+      ['legacy@example.com'],
+    )
     assert.equal(preservedLegacyHash.salt, importedHash.salt)
     assert.equal(preservedLegacyHash.hash, importedHash.hash)
   } finally {

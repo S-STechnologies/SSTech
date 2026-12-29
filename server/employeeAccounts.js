@@ -24,112 +24,105 @@ export function hashEmployeePassword(password) {
   return { salt: salt.toString('hex'), hash: passwordHash.toString('hex') }
 }
 
-export function seedEmployeeAccounts(db, localAccounts) {
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const migrationApplied = db.prepare(
-      'SELECT 1 FROM schema_migrations WHERE name = ?',
-    )
-    const markMigration = db.prepare(
-      'INSERT INTO schema_migrations (name) VALUES (?)',
-    )
+export async function seedEmployeeAccounts(db, localAccounts = []) {
+  await db.transaction(async (tx) => {
+    const hasMigration = async (name) =>
+      Boolean(await tx.get('SELECT 1 AS ok FROM schema_migrations WHERE name = ?', [name]))
+    const markMigration = (name) =>
+      tx.run('INSERT INTO schema_migrations (name) VALUES (?)', [name])
 
-    if (!migrationApplied.get(legacyImportMigration)) {
-      const insertLegacyEmployee = db.prepare(`
-        INSERT OR IGNORE INTO employees
-          (id, auth_subject, name, email, role, is_active)
-        VALUES (?, ?, ?, ?, ?, 1)
-      `)
-      const findCredential = db.prepare(
-        'SELECT 1 FROM employee_credentials WHERE employee_email = ?',
-      )
-      const insertCredential = db.prepare(`
-        INSERT OR IGNORE INTO employee_credentials
-          (employee_email, password_salt, password_hash)
-        VALUES (?, ?, ?)
-      `)
-
+    if (!(await hasMigration(legacyImportMigration))) {
       for (const account of localAccounts) {
-        insertLegacyEmployee.run(
-          `local:${account.email}`,
-          `local:${account.email}`,
-          account.name,
-          account.email,
-          account.role,
-        )
-        if (!findCredential.get(account.email)) {
-          const { salt, hash } = hashEmployeePassword(account.password)
-          insertCredential.run(account.email, salt, hash)
-        }
-      }
-      markMigration.run(legacyImportMigration)
-    }
-
-    if (!migrationApplied.get(initialEmployeesMigration)) {
-      const existingEmployee = db.prepare(`
-        SELECT e.id, EXISTS (
-          SELECT 1 FROM employee_credentials c
-          WHERE c.employee_email = e.email
-        ) AS hasCredential
-        FROM employees e WHERE e.email = ?
-      `)
-      const updateInitialEmployee = db.prepare(`
-        UPDATE employees SET name = ?, role = ?,
-          is_active = CASE WHEN ? = 1 THEN is_active ELSE 0 END,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE email = ?
-      `)
-      const insertInitialEmployee = db.prepare(`
-        INSERT INTO employees
-          (id, auth_subject, name, email, role, is_active)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `)
-
-      for (const account of INITIAL_EMPLOYEES) {
-        const existing = existingEmployee.get(account.email)
-        if (existing) {
-          updateInitialEmployee.run(
-            account.name,
-            account.role,
-            existing.hasCredential,
-            account.email,
-          )
-        } else {
-          insertInitialEmployee.run(
-            randomUUID(),
+        await tx.run(
+          `INSERT OR IGNORE INTO employees
+            (id, auth_subject, name, email, role, is_active)
+          VALUES (?, ?, ?, ?, ?, 1)`,
+          [
+            `local:${account.email}`,
             `local:${account.email}`,
             account.name,
             account.email,
             account.role,
-            0,
+          ],
+        )
+        const existingCred = await tx.get(
+          'SELECT 1 AS ok FROM employee_credentials WHERE employee_email = ?',
+          [account.email],
+        )
+        if (!existingCred) {
+          const { salt, hash } = hashEmployeePassword(account.password)
+          await tx.run(
+            `INSERT OR IGNORE INTO employee_credentials
+              (employee_email, password_salt, password_hash)
+            VALUES (?, ?, ?)`,
+            [account.email, salt, hash],
           )
         }
       }
-      markMigration.run(initialEmployeesMigration)
+      await markMigration(legacyImportMigration)
     }
 
-    db.exec('COMMIT')
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
+    if (!(await hasMigration(initialEmployeesMigration))) {
+      for (const account of INITIAL_EMPLOYEES) {
+        const existing = await tx.get(
+          `SELECT e.id, EXISTS (
+            SELECT 1 FROM employee_credentials c
+            WHERE c.employee_email = e.email
+          ) AS hasCredential
+          FROM employees e WHERE e.email = ?`,
+          [account.email],
+        )
+        if (existing) {
+          await tx.run(
+            `UPDATE employees SET name = ?, role = ?,
+              is_active = CASE WHEN ? = 1 THEN is_active ELSE 0 END,
+              updated_at = CURRENT_TIMESTAMP
+            WHERE email = ?`,
+            [
+              account.name,
+              account.role,
+              Number(existing.hasCredential) === 1 ? 1 : 0,
+              account.email,
+            ],
+          )
+        } else {
+          await tx.run(
+            `INSERT INTO employees
+              (id, auth_subject, name, email, role, is_active)
+            VALUES (?, ?, ?, ?, ?, 0)`,
+            [
+              randomUUID(),
+              `local:${account.email}`,
+              account.name,
+              account.email,
+              account.role,
+            ],
+          )
+        }
+      }
+      await markMigration(initialEmployeesMigration)
+    }
+  })
 }
 
-export function createPasswordSetupToken(db, email, createdByAdminId, purpose) {
+export async function createPasswordSetupToken(tx, email, createdByAdminId, purpose) {
   const token = randomBytes(32).toString('base64url')
   const tokenHash = hashPasswordSetupToken(token)
-  db.prepare('DELETE FROM employee_password_setup_tokens WHERE employee_email = ?')
-    .run(email)
-  db.prepare(`
-    INSERT INTO employee_password_setup_tokens
+  await tx.run(
+    'DELETE FROM employee_password_setup_tokens WHERE employee_email = ?',
+    [email],
+  )
+  await tx.run(
+    `INSERT INTO employee_password_setup_tokens
       (token_hash, employee_email, purpose, expires_at, created_by_admin_id)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(
-    tokenHash,
-    email,
-    purpose,
-    Date.now() + 24 * 60 * 60 * 1000,
-    createdByAdminId,
+    VALUES (?, ?, ?, ?, ?)`,
+    [
+      tokenHash,
+      email,
+      purpose,
+      Date.now() + 24 * 60 * 60 * 1000,
+      createdByAdminId,
+    ],
   )
   return token
 }

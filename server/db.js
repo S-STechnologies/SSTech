@@ -1,21 +1,85 @@
+import { createClient } from '@libsql/client'
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { STARTER_PRODUCTS, STARTER_SERVICES } from './catalogSeed.js'
 
-const databasePath = path.resolve(
-  process.env.PORTAL_DB_PATH || './data/portal.sqlite',
-)
-mkdirSync(path.dirname(databasePath), { recursive: true })
+const tursoUrl = process.env.TURSO_DATABASE_URL?.trim() || ''
+const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim() || ''
 
-export const db = new DatabaseSync(databasePath)
+let databaseUrl
+if (tursoUrl) {
+  databaseUrl = tursoUrl
+} else {
+  const localPath = path.resolve(
+    process.env.PORTAL_DB_PATH || './data/portal.sqlite',
+  )
+  mkdirSync(path.dirname(localPath), { recursive: true })
+  databaseUrl = `file:${localPath.replace(/\\/g, '/')}`
+}
 
-db.exec(`
-  PRAGMA foreign_keys = ON;
-  PRAGMA journal_mode = WAL;
-  PRAGMA busy_timeout = 5000;
+export const client = createClient({
+  url: databaseUrl,
+  authToken: tursoUrl ? tursoAuthToken : undefined,
+})
 
-  CREATE TABLE IF NOT EXISTS customers (
+function normalizeArgs(args) {
+  if (!args || args.length === 0) return []
+  return args.map((value) => (value === undefined ? null : value))
+}
+
+function toPlainRow(row) {
+  if (!row) return undefined
+  return { ...row }
+}
+
+function makeExecutor(target) {
+  return {
+    async execute(sql, args = []) {
+      return target.execute({ sql, args: normalizeArgs(args) })
+    },
+    async get(sql, args = []) {
+      const result = await target.execute({ sql, args: normalizeArgs(args) })
+      return result.rows.length > 0 ? toPlainRow(result.rows[0]) : undefined
+    },
+    async all(sql, args = []) {
+      const result = await target.execute({ sql, args: normalizeArgs(args) })
+      return result.rows.map((row) => toPlainRow(row))
+    },
+    async run(sql, args = []) {
+      const result = await target.execute({ sql, args: normalizeArgs(args) })
+      return {
+        changes: Number(result.rowsAffected ?? 0),
+        lastInsertRowid: result.lastInsertRowid,
+      }
+    },
+  }
+}
+
+export const db = {
+  ...makeExecutor(client),
+  async executeMultiple(sql) {
+    return client.executeMultiple(sql)
+  },
+  async transaction(callback) {
+    const tx = await client.transaction('write')
+    const txDb = makeExecutor(tx)
+    try {
+      const result = await callback(txDb)
+      await tx.commit()
+      return result
+    } catch (error) {
+      await tx.rollback().catch(() => {})
+      throw error
+    } finally {
+      tx.close()
+    }
+  },
+}
+
+export const isRemoteDb = Boolean(tursoUrl)
+
+const schemaStatements = [
+  `CREATE TABLE IF NOT EXISTS customers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     company_name TEXT,
@@ -25,9 +89,8 @@ db.exec(`
     city TEXT NOT NULL DEFAULT '',
     pincode TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS employees (
+  )`,
+  `CREATE TABLE IF NOT EXISTS employees (
     id TEXT PRIMARY KEY,
     auth_subject TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
@@ -37,17 +100,15 @@ db.exec(`
     created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS employee_credentials (
+  )`,
+  `CREATE TABLE IF NOT EXISTS employee_credentials (
     employee_email TEXT PRIMARY KEY COLLATE NOCASE
       REFERENCES employees(email) ON UPDATE CASCADE ON DELETE CASCADE,
     password_salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS products (
+  )`,
+  `CREATE TABLE IF NOT EXISTS products (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     brand TEXT NOT NULL,
@@ -63,9 +124,8 @@ db.exec(`
       CHECK (availability_status IN ('Available', 'Unavailable', 'Discontinued')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS services (
+  )`,
+  `CREATE TABLE IF NOT EXISTS services (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     description TEXT NOT NULL DEFAULT '',
@@ -74,9 +134,8 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Inactive')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS orders (
+  )`,
+  `CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL REFERENCES customers(id),
     service_id TEXT REFERENCES services(id),
@@ -95,9 +154,8 @@ db.exec(`
     stock_deducted INTEGER NOT NULL DEFAULT 0 CHECK (stock_deducted IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS order_items (
+  )`,
+  `CREATE TABLE IF NOT EXISTS order_items (
     id TEXT PRIMARY KEY,
     order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
     product_id TEXT NOT NULL REFERENCES products(id),
@@ -105,9 +163,8 @@ db.exec(`
     price REAL NOT NULL CHECK (price >= 0),
     tax_percentage REAL NOT NULL DEFAULT 0,
     discount REAL NOT NULL DEFAULT 0
-  );
-
-  CREATE TABLE IF NOT EXISTS enquiries (
+  )`,
+  `CREATE TABLE IF NOT EXISTS enquiries (
     id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL REFERENCES customers(id),
     category TEXT NOT NULL,
@@ -117,9 +174,8 @@ db.exec(`
     employee_remarks TEXT NOT NULL DEFAULT '',
     submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS tickets (
+  )`,
+  `CREATE TABLE IF NOT EXISTS tickets (
     id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL REFERENCES customers(id),
     category TEXT NOT NULL,
@@ -134,24 +190,21 @@ db.exec(`
     attachment_path TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS ticket_history (
+  )`,
+  `CREATE TABLE IF NOT EXISTS ticket_history (
     id TEXT PRIMARY KEY,
     ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
     employee_email TEXT NOT NULL,
     status TEXT NOT NULL,
     response TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS sessions (
+  )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
     sid TEXT PRIMARY KEY,
     session_data TEXT NOT NULL,
     expires_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS employee_password_setup_tokens (
+  )`,
+  `CREATE TABLE IF NOT EXISTS employee_password_setup_tokens (
     token_hash TEXT PRIMARY KEY,
     employee_email TEXT NOT NULL COLLATE NOCASE
       REFERENCES employees(email) ON UPDATE CASCADE ON DELETE CASCADE,
@@ -159,88 +212,113 @@ db.exec(`
     expires_at INTEGER NOT NULL,
     created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS schema_migrations (
+  )`,
+  `CREATE TABLE IF NOT EXISTS schema_migrations (
     name TEXT PRIMARY KEY,
     applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id)',
+  'CREATE INDEX IF NOT EXISTS idx_tickets_customer ON tickets(customer_id)',
+  'CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status)',
+  'CREATE INDEX IF NOT EXISTS idx_enquiries_status ON enquiries(status)',
+  'CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id)',
+  'CREATE INDEX IF NOT EXISTS idx_ticket_history_ticket ON ticket_history(ticket_id)',
+  'CREATE INDEX IF NOT EXISTS idx_employee_setup_email ON employee_password_setup_tokens(employee_email)',
+]
 
-  CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
-  CREATE INDEX IF NOT EXISTS idx_tickets_customer ON tickets(customer_id);
-  CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
-  CREATE INDEX IF NOT EXISTS idx_enquiries_status ON enquiries(status);
-  CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
-  CREATE INDEX IF NOT EXISTS idx_ticket_history_ticket ON ticket_history(ticket_id);
-  CREATE INDEX IF NOT EXISTS idx_employee_setup_email
-    ON employee_password_setup_tokens(employee_email);
-`)
+let initPromise = null
 
-const employeeColumns = db.prepare('PRAGMA table_info(employees)').all()
-if (!employeeColumns.some((column) => column.name === 'is_active')) {
-  db.exec('ALTER TABLE employees ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))')
-}
-if (!employeeColumns.some((column) => column.name === 'created_by_admin_id')) {
-  db.exec('ALTER TABLE employees ADD COLUMN created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL')
-}
-if (
-  employeeColumns.some((column) => column.name === 'oidc_subject') &&
-  !employeeColumns.some((column) => column.name === 'auth_subject')
-) {
-  db.exec('ALTER TABLE employees RENAME COLUMN oidc_subject TO auth_subject')
-}
+async function runSchemaAndSeed() {
+  if (!isRemoteDb) {
+    await db.execute('PRAGMA journal_mode = WAL')
+    await db.execute('PRAGMA busy_timeout = 5000')
+  }
+  await db.execute('PRAGMA foreign_keys = ON')
 
-const orderColumns = db.prepare('PRAGMA table_info(orders)').all()
-if (!orderColumns.some((column) => column.name === 'service_id')) {
-  db.exec('ALTER TABLE orders ADD COLUMN service_id TEXT REFERENCES services(id)')
-}
-if (!orderColumns.some((column) => column.name === 'stock_deducted')) {
-  db.exec('ALTER TABLE orders ADD COLUMN stock_deducted INTEGER NOT NULL DEFAULT 0 CHECK (stock_deducted IN (0, 1))')
-}
-const productColumns = db.prepare('PRAGMA table_info(products)').all()
-if (!productColumns.some((column) => column.name === 'default_discount')) {
-  db.exec('ALTER TABLE products ADD COLUMN default_discount REAL NOT NULL DEFAULT 0')
-  const restoreStarterDiscount = db.prepare(
-    'UPDATE products SET default_discount = ? WHERE sku = ?',
+  await client.batch(
+    schemaStatements.map((sql) => ({ sql, args: [] })),
+    'write',
   )
-  for (const product of STARTER_PRODUCTS) {
-    restoreStarterDiscount.run(product.defaultDiscount, product.code)
+
+  const employeeColumns = await db.all('PRAGMA table_info(employees)')
+  if (!employeeColumns.some((column) => column.name === 'is_active')) {
+    await db.execute('ALTER TABLE employees ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))')
+  }
+  if (!employeeColumns.some((column) => column.name === 'created_by_admin_id')) {
+    await db.execute('ALTER TABLE employees ADD COLUMN created_by_admin_id TEXT REFERENCES employees(id) ON DELETE SET NULL')
+  }
+  if (
+    employeeColumns.some((column) => column.name === 'oidc_subject') &&
+    !employeeColumns.some((column) => column.name === 'auth_subject')
+  ) {
+    await db.execute('ALTER TABLE employees RENAME COLUMN oidc_subject TO auth_subject')
+  }
+
+  const orderColumns = await db.all('PRAGMA table_info(orders)')
+  if (!orderColumns.some((column) => column.name === 'service_id')) {
+    await db.execute('ALTER TABLE orders ADD COLUMN service_id TEXT REFERENCES services(id)')
+  }
+  if (!orderColumns.some((column) => column.name === 'stock_deducted')) {
+    await db.execute('ALTER TABLE orders ADD COLUMN stock_deducted INTEGER NOT NULL DEFAULT 0 CHECK (stock_deducted IN (0, 1))')
+  }
+
+  const productColumns = await db.all('PRAGMA table_info(products)')
+  if (!productColumns.some((column) => column.name === 'default_discount')) {
+    await db.execute('ALTER TABLE products ADD COLUMN default_discount REAL NOT NULL DEFAULT 0')
+    for (const product of STARTER_PRODUCTS) {
+      await db.run(
+        'UPDATE products SET default_discount = ? WHERE sku = ?',
+        [product.defaultDiscount, product.code],
+      )
+    }
+  }
+  if (!productColumns.some((column) => column.name === 'quantity_on_hand')) {
+    await db.execute('ALTER TABLE products ADD COLUMN quantity_on_hand INTEGER NOT NULL DEFAULT 0 CHECK (quantity_on_hand >= 0)')
+  }
+
+  const ticketColumns = await db.all('PRAGMA table_info(tickets)')
+  if (!ticketColumns.some((column) => column.name === 'attachment_url')) {
+    await db.execute('ALTER TABLE tickets ADD COLUMN attachment_url TEXT')
+  }
+
+  if (!(await db.get('SELECT 1 AS ok FROM products LIMIT 1'))) {
+    for (const product of STARTER_PRODUCTS) {
+      await db.run(
+        `INSERT OR IGNORE INTO products
+          (id, name, brand, model, sku, description, price, default_discount, tax_percentage, warranty_period)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          product.code,
+          product.name,
+          product.brand,
+          product.name.replace(`${product.brand} `, ''),
+          product.code,
+          '',
+          product.unitPrice,
+          product.defaultDiscount,
+          product.taxRate,
+          `${product.warrantyYears} years`,
+        ],
+      )
+    }
+  }
+
+  if (!(await db.get('SELECT 1 AS ok FROM services LIMIT 1'))) {
+    for (const [index, service] of STARTER_SERVICES.entries()) {
+      await db.run(
+        'INSERT OR IGNORE INTO services (id, name, category) VALUES (?, ?, ?)',
+        [`SST-SVC-${index + 1}`, service, service.split(' ')[0]],
+      )
+    }
   }
 }
-if (!productColumns.some((column) => column.name === 'quantity_on_hand')) {
-  db.exec('ALTER TABLE products ADD COLUMN quantity_on_hand INTEGER NOT NULL DEFAULT 0 CHECK (quantity_on_hand >= 0)')
-}
 
-const insertProduct = db.prepare(`
-  INSERT OR IGNORE INTO products
-    (id, name, brand, model, sku, description, price, default_discount, tax_percentage, warranty_period)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-`)
-
-if (!db.prepare('SELECT 1 FROM products LIMIT 1').get()) {
-  for (const product of STARTER_PRODUCTS) {
-    insertProduct.run(
-      product.code,
-      product.name,
-      product.brand,
-      product.name.replace(`${product.brand} `, ''),
-      product.code,
-      '',
-      product.unitPrice,
-      product.defaultDiscount,
-      product.taxRate,
-      `${product.warrantyYears} years`,
-    )
+export function ensureDatabaseReady() {
+  if (!initPromise) {
+    initPromise = runSchemaAndSeed().catch((error) => {
+      initPromise = null
+      throw error
+    })
   }
-}
-
-const insertService = db.prepare(`
-  INSERT OR IGNORE INTO services (id, name, category)
-  VALUES (?, ?, ?)
-`)
-
-if (!db.prepare('SELECT 1 FROM services LIMIT 1').get()) {
-  for (const [index, service] of STARTER_SERVICES.entries()) {
-    insertService.run(`SST-SVC-${index + 1}`, service, service.split(' ')[0])
-  }
+  return initPromise
 }
