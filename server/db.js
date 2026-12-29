@@ -9,6 +9,10 @@ const tursoAuthToken = process.env.TURSO_AUTH_TOKEN?.trim() || ''
 let databaseUrl
 if (tursoUrl) {
   databaseUrl = tursoUrl
+} else if (process.env.VERCEL) {
+  throw new Error(
+    'TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set in Vercel Environment Variables.',
+  )
 } else {
   const localPath = path.resolve(
     process.env.PORTAL_DB_PATH || './data/portal.sqlite',
