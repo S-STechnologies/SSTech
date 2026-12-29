@@ -1093,20 +1093,28 @@ app.use('/api/management', requireEmployee, (request, response, next) => {
 app.get('/api/management/summary', async (_request, response, next) => {
   try {
     const count = async (query) => Number((await db.get(query)).count)
-    const [totalOrders, pendingOrders, openTickets, resolvedTickets, newEnquiries] =
-      await Promise.all([
-        count('SELECT COUNT(*) AS count FROM orders'),
-        count("SELECT COUNT(*) AS count FROM orders WHERE status IN ('NEW', 'PROCESSING')"),
-        count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Open', 'In Progress', 'Pending')"),
-        count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Resolved', 'Closed')"),
-        count("SELECT COUNT(*) AS count FROM enquiries WHERE status = 'New'"),
-      ])
+    const [
+      totalOrders,
+      pendingOrders,
+      openTickets,
+      resolvedTickets,
+      newEnquiries,
+      totalCustomers,
+    ] = await Promise.all([
+      count('SELECT COUNT(*) AS count FROM orders'),
+      count("SELECT COUNT(*) AS count FROM orders WHERE status IN ('NEW', 'PROCESSING')"),
+      count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Open', 'In Progress', 'Pending')"),
+      count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Resolved', 'Closed')"),
+      count("SELECT COUNT(*) AS count FROM enquiries WHERE status = 'New'"),
+      count('SELECT COUNT(*) AS count FROM customers'),
+    ])
     response.json({
       totalOrders,
       pendingOrders,
       openTickets,
       resolvedTickets,
       newEnquiries,
+      totalCustomers,
     })
   } catch (error) {
     next(error)
@@ -1927,7 +1935,9 @@ app.post('/api/management/products', requireAdmin, async (request, response, nex
       name: text(request.body.name, 'Product name', 180),
       brand: text(request.body.brand, 'Brand', 100),
       model: String(request.body.model || '').trim().slice(0, 120),
-      sku: text(request.body.sku, 'Item code / SKU', 120),
+      sku:
+        String(request.body.sku || '').trim().slice(0, 120) ||
+        `SKU-${randomBytes(4).toString('hex').toUpperCase()}`,
       description: String(request.body.description || '').trim().slice(0, 4000),
       price: Number(request.body.price),
       defaultDiscount: Number(request.body.defaultDiscount || 0),

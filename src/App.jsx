@@ -9,6 +9,7 @@ const emptySummary = {
   openTickets: 0,
   resolvedTickets: 0,
   newEnquiries: 0,
+  totalCustomers: 0,
 }
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
@@ -74,7 +75,8 @@ function App() {
   const [queue, setQueue] = useState('tickets')
   const [search, setSearch] = useState('')
   const [summary, setSummary] = useState(emptySummary)
-  const [records, setRecords] = useState([])
+  const [recordsByQueue, setRecordsByQueue] = useState({})
+  const [queueLoading, setQueueLoading] = useState(false)
   const [employeeList, setEmployeeList] = useState([])
   const [editing, setEditing] = useState(null)
   const [ticketHistory, setTicketHistory] = useState([])
@@ -131,15 +133,9 @@ function App() {
   useEffect(() => {
     if (!employee) return
     let cancelled = false
-    Promise.all([
-      api('/management/summary'),
-      api(`/management/${queue}?q=${encodeURIComponent(search)}`),
-    ])
-      .then(([nextSummary, nextRecords]) => {
-        if (cancelled) return
-        setSummary(nextSummary)
-        setRecords(nextRecords)
-        setDashboardError('')
+    api('/management/summary')
+      .then((nextSummary) => {
+        if (!cancelled) setSummary(nextSummary)
       })
       .catch((error) => {
         if (!cancelled) setDashboardError(error.message)
@@ -147,7 +143,32 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [employee, queue, search])
+  }, [employee])
+
+  useEffect(() => {
+    if (!employee || section !== 'employees') return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (cancelled) return
+      setQueueLoading(true)
+      api(`/management/${queue}?q=${encodeURIComponent(search)}`)
+        .then((nextRecords) => {
+          if (cancelled) return
+          setRecordsByQueue((current) => ({ ...current, [queue]: nextRecords }))
+          setDashboardError('')
+        })
+        .catch((error) => {
+          if (!cancelled) setDashboardError(error.message)
+        })
+        .finally(() => {
+          if (!cancelled) setQueueLoading(false)
+        })
+    }, search ? 200 : 0)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [employee, section, queue, search])
 
   useEffect(() => {
     if (!employee || employee.role !== 'Admin' || section !== 'user-management') return
@@ -187,7 +208,7 @@ function App() {
     { id: 'orders', label: 'Orders', count: summary.totalOrders },
     { id: 'products', label: 'Products', count: products.length },
     { id: 'services', label: 'Services', count: services.length },
-    { id: 'customers', label: 'Customers', count: 0 },
+    { id: 'customers', label: 'Customers', count: summary.totalCustomers || 0 },
   ]
 
   function addProduct(event) {
@@ -341,6 +362,8 @@ function App() {
       await api('/auth/logout', { method: 'POST' })
       setEmployee(null)
       setEmployeeList([])
+      setRecordsByQueue({})
+      setSummary(emptySummary)
       setSection('orders')
       setQueue('tickets')
     } catch (error) {
@@ -488,7 +511,7 @@ function App() {
         api(`/management/${queue}?q=${encodeURIComponent(search)}`),
       ])
       setSummary(nextSummary)
-      setRecords(nextRecords)
+      setRecordsByQueue({ [queue]: nextRecords })
     } catch (error) {
       setDashboardError(error.message)
     }
@@ -592,7 +615,7 @@ function App() {
       const nextRecords = await api(
         `/management/${queue}?q=${encodeURIComponent(search)}`,
       )
-      setRecords(nextRecords)
+      setRecordsByQueue((current) => ({ ...current, [queue]: nextRecords }))
       setSummary(await api('/management/summary'))
     } catch (error) {
       setEditError(error.message)
@@ -608,7 +631,10 @@ function App() {
       await api(`/management/products/${encodeURIComponent(product.id)}`, {
         method: 'DELETE',
       })
-      setRecords((current) => current.filter((record) => record.id !== product.id))
+      setRecordsByQueue((current) => ({
+        ...current,
+        products: (current.products || []).filter((record) => record.id !== product.id),
+      }))
       setProducts(await api('/products'))
     } catch (error) {
       setDashboardError(error.message)
@@ -901,6 +927,8 @@ function App() {
       ['New enquiries', summary.newEnquiries, 'enquiries'],
     ]
     const canManageCatalog = employee.role === 'Admin'
+    const records = recordsByQueue[queue] || []
+    const isInitialQueueLoad = queueLoading && !recordsByQueue[queue]
 
     return (
       <section className="employee-page">
@@ -929,17 +957,17 @@ function App() {
           <div className="table-wrap">
             {queue === 'tickets' && (
               <table><thead><tr><th>Ticket</th><th>Customer / issue</th><th>Priority</th><th>Assigned to</th><th>Status</th><th /></tr></thead><tbody>
-                {records.map((ticket) => <tr key={ticket.id}><td><strong>{ticket.id}</strong><small>{new Date(ticket.createdAt).toLocaleDateString()}</small></td><td><strong>{ticket.customerName}</strong><small>{ticket.subject}</small></td><td><span className={`priority priority-${ticket.priority.toLowerCase()}`}>{ticket.priority}</span></td><td>{ticket.assignedEmployee || 'Unassigned'}</td><td><span className="status-pill">{ticket.status}</span></td><td><button className="table-action" onClick={() => startEditing('tickets', ticket)}>Update</button></td></tr>)}
+                {records.map((ticket) => <tr key={ticket.id}><td><strong>{ticket.id}</strong><small>{ticket.createdAt ? new Date(ticket.createdAt).toLocaleDateString() : '—'}</small></td><td><strong>{ticket.customerName}</strong><small>{ticket.subject}</small></td><td><span className={`priority priority-${(ticket.priority || 'medium').toLowerCase()}`}>{ticket.priority || 'Medium'}</span></td><td>{ticket.assignedEmployee || 'Unassigned'}</td><td><span className="status-pill">{ticket.status || 'Open'}</span></td><td><button className="table-action" onClick={() => startEditing('tickets', ticket)}>Update</button></td></tr>)}
               </tbody></table>
             )}
             {queue === 'orders' && (
               <table><thead><tr><th>Order</th><th>Customer</th><th>Delivery</th><th>Total</th><th>Status</th><th /></tr></thead><tbody>
-                {records.map((order) => <tr key={order.id}><td><strong>{order.id}</strong><small>{new Date(order.createdAt).toLocaleDateString()}</small></td><td><strong>{order.customerName}</strong><small>{order.companyName}</small></td><td>{order.itemsSummary || order.deliveryAddress}</td><td>{money(order.totalAmount)}</td><td><span className={`status-pill status-${order.status.toLowerCase()}`}>{order.status}</span></td><td><button className="table-action" onClick={() => startEditing('orders', order)}>Edit</button></td></tr>)}
+                {records.map((order) => <tr key={order.id}><td><strong>{order.id}</strong><small>{order.createdAt ? new Date(order.createdAt).toLocaleDateString() : '—'}</small></td><td><strong>{order.customerName}</strong><small>{order.companyName}</small></td><td>{order.itemsSummary || order.deliveryAddress}</td><td>{money(order.totalAmount)}</td><td><span className={`status-pill status-${(order.status || 'new').toLowerCase()}`}>{order.status || 'NEW'}</span></td><td><button className="table-action" onClick={() => startEditing('orders', order)}>Edit</button></td></tr>)}
               </tbody></table>
             )}
             {queue === 'enquiries' && (
               <table><thead><tr><th>Query</th><th>Customer</th><th>Category</th><th>Subject</th><th>Status</th><th /></tr></thead><tbody>
-                {records.map((enquiry) => <tr key={enquiry.id}><td><strong>{enquiry.id}</strong><small>{new Date(enquiry.submittedAt).toLocaleDateString()}</small></td><td><strong>{enquiry.customerName}</strong><small>{enquiry.email}</small></td><td>{enquiry.category}</td><td>{enquiry.subject}</td><td><span className="status-pill">{enquiry.status}</span></td><td><button className="table-action" onClick={() => startEditing('enquiries', enquiry)}>Respond</button></td></tr>)}
+                {records.map((enquiry) => <tr key={enquiry.id}><td><strong>{enquiry.id}</strong><small>{enquiry.submittedAt ? new Date(enquiry.submittedAt).toLocaleDateString() : '—'}</small></td><td><strong>{enquiry.customerName}</strong><small>{enquiry.email}</small></td><td>{enquiry.category}</td><td>{enquiry.subject}</td><td><span className="status-pill">{enquiry.status}</span></td><td><button className="table-action" onClick={() => startEditing('enquiries', enquiry)}>Respond</button></td></tr>)}
               </tbody></table>
             )}
             {queue === 'products' && (
@@ -957,7 +985,8 @@ function App() {
                 {records.map((customer) => <tr key={customer.id}><td><strong>{customer.name}</strong><small>{customer.id}</small></td><td>{customer.companyName}</td><td>{customer.email}</td><td>{customer.phone}</td><td>{customer.address}</td></tr>)}
               </tbody></table>
             )}
-            {!records.length && <p className="empty-table">No {queue} found.</p>}
+            {isInitialQueueLoad && <p className="empty-table">Loading {queue}…</p>}
+            {!isInitialQueueLoad && !records.length && <p className="empty-table">No {queue} found.</p>}
           </div>
           <div className="queue-tabs dashboard-actions">
             {canManageCatalog && <button className="button button-secondary" onClick={() => startEditing(queue, null)} disabled={!['products', 'services'].includes(queue)}>Add {queue === 'products' ? 'product' : 'service'}</button>}
@@ -1060,7 +1089,7 @@ function App() {
           {employee?.role === 'Admin' && <button className={section === 'user-management' ? 'nav-link active' : 'nav-link'} onClick={() => { setManagementLoading(true); setSection('user-management') }}>User Management</button>}
         </nav>
         <div className="header-right">
-          <span className="support-line">Need help? <strong>+91 7718953563</strong></span>
+          <span className="support-line">Need help? <strong><a href="tel:+917718953563">+91 7718953563</a></strong><strong><a href="tel:02240066213">022-40066213</a></strong></span>
           {employee ? (
             <button className="account-button" onClick={signOut}><span className="avatar">{employee.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</span><span>{employee.name} <small>Sign out</small></span></button>
           ) : (
@@ -1124,15 +1153,15 @@ function App() {
               <label className="field-label">Employee remarks<textarea rows="4" value={editing.data.employeeRemarks || ''} onChange={(event) => setEditField('employeeRemarks', event.target.value)} /></label>
             </>}
             {editing.type === 'products' && <>
-              <label className="field-label">Product name<input required value={editing.data.name || ''} onChange={(event) => setEditField('name', event.target.value)} /></label>
+              <label className="field-label">Product name <span>*</span><input required value={editing.data.name || ''} onChange={(event) => setEditField('name', event.target.value)} /></label>
               <div className="field-grid">
-                <label className="field-label">Brand<input required value={editing.data.brand || ''} onChange={(event) => setEditField('brand', event.target.value)} /></label>
+                <label className="field-label">Brand <span>*</span><input required value={editing.data.brand || ''} onChange={(event) => setEditField('brand', event.target.value)} /></label>
                 <label className="field-label">Model<input value={editing.data.model || ''} onChange={(event) => setEditField('model', event.target.value)} /></label>
-                <label className="field-label">Item code / SKU<input required value={editing.data.sku || ''} onChange={(event) => setEditField('sku', event.target.value)} /></label>
-                <label className="field-label">Price<input type="number" min="0" step="0.01" required value={editing.data.price ?? ''} onChange={(event) => setEditField('price', event.target.value)} /></label>
+                <label className="field-label">Item code / SKU<input value={editing.data.sku || ''} onChange={(event) => setEditField('sku', event.target.value)} /></label>
+                <label className="field-label">Price <span>*</span><input type="number" min="0" step="0.01" required value={editing.data.price ?? ''} onChange={(event) => setEditField('price', event.target.value)} /></label>
                 <label className="field-label">Default discount<input type="number" min="0" step="0.01" value={editing.data.defaultDiscount ?? 0} onChange={(event) => setEditField('defaultDiscount', event.target.value)} /></label>
-                <label className="field-label">Tax percentage<input type="number" min="0" step="0.01" required value={editing.data.taxRate ?? ''} onChange={(event) => setEditField('taxRate', event.target.value)} /></label>
-                <label className="field-label">Quantity on hand<input type="number" min="0" step="1" required value={editing.data.quantityOnHand ?? 0} onChange={(event) => setEditField('quantityOnHand', event.target.value)} /></label>
+                <label className="field-label">Tax percentage <span>*</span><input type="number" min="0" step="0.01" required value={editing.data.taxRate ?? ''} onChange={(event) => setEditField('taxRate', event.target.value)} /></label>
+                <label className="field-label">Quantity on hand <span>*</span><input type="number" min="0" step="1" required value={editing.data.quantityOnHand ?? 0} onChange={(event) => setEditField('quantityOnHand', event.target.value)} /></label>
                 <label className="field-label">Warranty period<input value={editing.data.warrantyPeriod || ''} onChange={(event) => setEditField('warrantyPeriod', event.target.value)} /></label>
               </div>
               <label className="field-label">Description<textarea rows="3" value={editing.data.description || ''} onChange={(event) => setEditField('description', event.target.value)} /></label>
@@ -1150,7 +1179,7 @@ function App() {
           </form>
         </div>
       )}
-      <footer className="site-footer"><div className="footer-brand"><img className="footer-logo" src={companyLogo} alt="" /><strong>S S Technologies<span> </span></strong></div><span>Thoughtful technology. Dependable people.</span><span>© {new Date().getFullYear()} S S Technologies</span></footer>
+      <footer className="site-footer"><div className="footer-left"><div className="footer-brand"><img className="footer-logo" src={companyLogo} alt="" /><strong>S S Technologies<span> </span></strong></div><a className="footer-email" href="mailto:info@s-stechnologies.com">info@s-stechnologies.com</a></div><span className="footer-tagline">Thoughtful technology.</span><span className="footer-copy">© {new Date().getFullYear()} S S Technologies</span></footer>
     </div>
   )
 }

@@ -1,29 +1,39 @@
 :root {
-  --color-primary: #087e8b;
-  --color-secondary: #066a76;
-  --color-background: #f6f8f9;
-  --color-sidebar: #f5f8f9;
+  --color-primary: #001B3D;
+  --color-secondary: #012B5E;
+  --color-background: #F1F9FE;
+  --color-sidebar: #ECF6FD;
   --color-header: #fff;
   --color-button: var(--color-primary);
   --color-button-hover: var(--color-secondary);
-  --color-text: #192b39;
+  --color-text: #001B3D;
   --color-card-background: #fff;
-  --color-border: #e5eaec;
+  --color-border: #D4E6F2;
   --font-family: Inter, "Segoe UI", Arial, sans-serif;
 
   --ink: var(--color-text);
-  --muted: #71808a;
+  --muted: #556B82;
   --teal: var(--color-primary);
   --teal-dark: var(--color-button-hover);
   --line: var(--color-border);
   --soft: var(--color-sidebar);
   --white: var(--color-card-background);
-  --shadow: 0 10px 35px rgba(27, 49, 62, .06);
+  --shadow: 0 10px 35px rgba(0, 27, 61, .07);
+
+  --content-max: clamp(1140px, 86vw, 1680px);
+  --font-xs: clamp(11px, 0.7vw, 13px);
+  --font-sm: clamp(12px, 0.78vw, 14px);
+  --font-base: clamp(13px, 0.85vw, 15.5px);
+  --font-md: clamp(15px, 1vw, 18px);
+  --font-lg: clamp(18px, 1.3vw, 24px);
+  --font-xl: clamp(28px, 3vw, 52px);
 
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   font-family: var(--font-family);
+  font-size: var(--font-base);
+  line-height: 1.5;
   color: var(--color-text);
   background: var(--color-background);
 }
