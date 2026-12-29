@@ -1,0 +1,14 @@
+[
+  {
+    "name": "Admin Name",
+    "email": "admin@example.com",
+    "password": "replace-with-a-private-password",
+    "role": "Admin"
+  },
+  {
+    "name": "Employee Name",
+    "email": "employee@example.com",
+    "password": "replace-with-a-different-private-password",
+    "role": "Employee"
+  }
+]

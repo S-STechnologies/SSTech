@@ -22,8 +22,25 @@ async function api(path, options = {}) {
     credentials: 'same-origin',
   })
   if (response.status === 204) return null
-  const data = await response.json()
-  if (!response.ok) throw new Error(data.error || 'The request could not be completed.')
+  const responseText = await response.text()
+  let data
+  try {
+    data = JSON.parse(responseText)
+  } catch {
+    if (response.status === 502) {
+      throw new Error(
+        'The API server is unavailable. Start it with npm run dev locally or check the hosting service.',
+      )
+    }
+    throw new Error(`The server returned an invalid response (HTTP ${response.status}).`)
+  }
+  if (!response.ok) {
+    throw new Error(
+      typeof data?.error === 'string'
+        ? data.error
+        : 'The request could not be completed.',
+    )
+  }
   return data
 }
 
@@ -699,7 +716,7 @@ function App() {
         <section className="login-page">
           <div className="login-art">
             <span className="login-orbit orbit-one" /><span className="login-orbit orbit-two" />
-            <div className="login-art-content"><span className="login-art-icon">S</span><p className="eyebrow">S S Technologies</p><h2>Great service<br />starts <span>behind the scenes.</span></h2><p>One place to keep every customer promise moving.</p><div className="login-mini-stat"><span>✦</span><div><strong>Operations portal</strong><small>Orders · Support · Enquiries</small></div></div></div>
+            <div className="login-art-content"><img className="login-art-logo" src={companyLogo} alt="" /><p className="eyebrow">S S Technologies</p><h2>Great service<br />starts <span>behind the scenes.</span></h2><p>One place to keep every customer promise moving.</p><div className="login-mini-stat"><span>✦</span><div><strong>Operations portal</strong><small>Orders · Support · Enquiries</small></div></div></div>
           </div>
           <div className="login-panel">
             <p className="eyebrow">EMPLOYEE ACCESS</p>
@@ -797,13 +814,13 @@ function App() {
     <div className="app-shell">
       <header className="topbar">
         <a className="brand" href="#home" onClick={(event) => { event.preventDefault(); setSection('orders'); setClientMode('order'); setActiveOrder(null); setActiveTicket(null); setActiveEnquiry(null) }} aria-label="S S Technologies">
-          <span className="brand-mark"><img src={companyLogo} alt="" /></span>
+          <img className="company-logo" src={companyLogo} alt="" />
           <span>S S Technologies<span className="brand-light"></span><small>Computer Sales Service, AMC, Networking</small></span>
         </a>
         <nav className="main-nav" aria-label="Main navigation">
           <button className={section === 'orders' && clientMode === 'order' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('order'); setFormError('') }}>Order desk</button>
           <button className={section === 'orders' && clientMode === 'support' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('support'); setActiveTicket(null); setFormError('') }}>Ticket</button>
-          <button className={section === 'employees' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('employees'); setLoginError('') }}>Employees</button>
+          <button className={section === 'employees' ? 'nav-link active' : 'nav-link'} onClick={() => setSection('employees')}>Employees</button>
         </nav>
         <div className="header-right">
           <span className="support-line">Need help? <strong>+91 7718953563</strong></span>
@@ -872,7 +889,7 @@ function App() {
           </form>
         </div>
       )}
-      <footer className="site-footer"><div className="footer-brand"><span className="brand-mark">S</span><strong>S S Technologies<span> </span></strong></div><span>Thoughtful technology. Dependable people.</span><span>© {new Date().getFullYear()} S S Technologies</span></footer>
+      <footer className="site-footer"><div className="footer-brand"><img className="footer-logo" src={companyLogo} alt="" /><strong>S S Technologies<span> </span></strong></div><span>Thoughtful technology. Dependable people.</span><span>© {new Date().getFullYear()} S S Technologies</span></footer>
     </div>
   )
 }

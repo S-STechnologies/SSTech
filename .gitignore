@@ -14,6 +14,7 @@ dist-ssr
 .env
 .env.*
 !.env.example
+.employee-accounts.json
 /data/
 
 # Editor directories and files

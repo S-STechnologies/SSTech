@@ -1,6 +1,6 @@
 import 'dotenv/config'
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import express from 'express'
@@ -10,6 +10,9 @@ import { db } from './db.js'
 
 const app = express()
 const port = Number(process.env.PORT || 3001)
+const host =
+  process.env.HOST ||
+  (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1')
 const appOriginUrl = new URL(
   process.env.APP_ORIGIN || 'http://127.0.0.1:5173',
 )
@@ -57,17 +60,18 @@ const allowedOrderStatuses = [
 ]
 
 function readLocalEmployeeAccounts() {
-  const rawAccounts = process.env.LOCAL_EMPLOYEE_ACCOUNTS_JSON?.trim()
-  if (!rawAccounts) return []
+  const accountsPath = path.resolve('./.employee-accounts.json')
+  if (!existsSync(accountsPath)) return []
 
+  const rawAccounts = readFileSync(accountsPath, 'utf8')
   let parsedAccounts
   try {
     parsedAccounts = JSON.parse(rawAccounts)
   } catch {
-    throw new Error('LOCAL_EMPLOYEE_ACCOUNTS_JSON must contain a valid JSON array.')
+    throw new Error('.employee-accounts.json must contain a valid JSON array.')
   }
   if (!Array.isArray(parsedAccounts)) {
-    throw new Error('LOCAL_EMPLOYEE_ACCOUNTS_JSON must contain a valid JSON array.')
+    throw new Error('.employee-accounts.json must contain a valid JSON array.')
   }
 
   const emails = new Set()
@@ -490,7 +494,7 @@ app.post('/api/auth/login', requireSameOrigin, (request, response, next) => {
   try {
     if (localEmployeeAccounts.length === 0) {
       response.status(503).json({
-        error: 'Local employee accounts are not configured. Add LOCAL_EMPLOYEE_ACCOUNTS_JSON to the server environment and restart it.',
+        error: 'Local employee accounts are not configured. Add at least one account to .employee-accounts.json and restart the server.',
       })
       return
     }
@@ -1615,9 +1619,9 @@ app.use((error, _request, response, next) => {
   })
 })
 
-app.listen(port, process.env.HOST || '127.0.0.1', () => {
-  console.log(`S.S. Technologies API listening on ${process.env.HOST || '127.0.0.1'}:${port}`)
+app.listen(port, host, () => {
+  console.log(`S.S. Technologies API listening on ${host}:${port}`)
   if (localEmployeeAccounts.length === 0) {
-    console.warn('Employee sign-in is disabled until LOCAL_EMPLOYEE_ACCOUNTS_JSON is configured.')
+    console.warn('Employee sign-in is disabled until .employee-accounts.json is configured.')
   }
 })

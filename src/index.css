@@ -1,3 +1,33 @@
+:root {
+  --color-primary: #087e8b;
+  --color-secondary: #066a76;
+  --color-background: #f6f8f9;
+  --color-sidebar: #f5f8f9;
+  --color-header: #fff;
+  --color-button: var(--color-primary);
+  --color-button-hover: var(--color-secondary);
+  --color-text: #192b39;
+  --color-card-background: #fff;
+  --color-border: #e5eaec;
+  --font-family: Inter, "Segoe UI", Arial, sans-serif;
+
+  --ink: var(--color-text);
+  --muted: #71808a;
+  --teal: var(--color-primary);
+  --teal-dark: var(--color-button-hover);
+  --line: var(--color-border);
+  --soft: var(--color-sidebar);
+  --white: var(--color-card-background);
+  --shadow: 0 10px 35px rgba(27, 49, 62, .06);
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  font-family: var(--font-family);
+  color: var(--color-text);
+  background: var(--color-background);
+}
+
 html {
   min-width: 320px;
   min-height: 100%;
@@ -6,11 +36,11 @@ html {
 
 button:focus-visible,
 a:focus-visible {
-  outline: 3px solid rgba(8, 126, 139, .36);
+  outline: 3px solid var(--color-primary);
   outline-offset: 3px;
 }
 
 ::selection {
-  background: #c7e7e9;
-  color: #18343b;
+  background: var(--color-primary);
+  color: var(--color-card-background);
 }

@@ -1,17 +1,23 @@
 import react from '@vitejs/plugin-react'
-import { defineConfig } from 'vite'
+import process from 'node:process'
+import { defineConfig, loadEnv } from 'vite'
 
-// https://vite.dev/config/
-export default defineConfig({
-  devtools: {
-    // Remove this `apply` property to enable devtools for build as well
-    apply: 'serve',
-  },
-  plugins: [react()],
-  server: {
-    host: '127.0.0.1',
-    proxy: {
-      '/api': 'http://127.0.0.1:3001',
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '')
+  const apiHost =
+    env.HOST && env.HOST !== '0.0.0.0' ? env.HOST : '127.0.0.1'
+
+  return {
+    devtools: {
+      apply: 'serve',
     },
-  },
+    plugins: [react()],
+    server: {
+      host: '127.0.0.1',
+      strictPort: true,
+      proxy: {
+        '/api': `http://${apiHost}:${env.PORT || '3001'}`,
+      },
+    },
+  }
 })
