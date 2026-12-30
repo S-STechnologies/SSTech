@@ -342,10 +342,16 @@ export function buildQuotationHtml(order, logoSrc, money) {
 
     <div class="summary-wrap">
       <div class="summary-box">
-        <div class="summary-row"><span>Subtotal</span><strong>${escapeHtml(money(summary.subtotal))}</strong></div>
-        ${summary.totalDiscount > 0 ? `<div class="summary-row"><span>Discount</span><strong>-${escapeHtml(money(summary.totalDiscount))}</strong></div>` : ''}
-        <div class="summary-row"><span>Total Taxable Amount</span><strong>${escapeHtml(money(summary.totalTaxable))}</strong></div>
-        <div class="summary-row"><span>Total Tax (GST)</span><strong>${escapeHtml(money(summary.totalTax))}</strong></div>
+        ${normalizedItems.length > 0 ? `
+          <div class="summary-row"><span>Subtotal</span><strong>${escapeHtml(money(summary.subtotal))}</strong></div>
+          ${summary.totalDiscount > 0 ? `<div class="summary-row"><span>Discount</span><strong>-${escapeHtml(money(summary.totalDiscount))}</strong></div>` : ''}
+          <div class="summary-row"><span>Total Taxable Amount</span><strong>${escapeHtml(money(summary.totalTaxable))}</strong></div>
+          <div class="summary-row"><span>Total Tax (GST)</span><strong>${escapeHtml(money(summary.totalTax))}</strong></div>
+        ` : `
+          <div class="summary-row"><span>Saved Subtotal</span><strong>${escapeHtml(money(Number(order.subtotal || 0)))}</strong></div>
+          ${Number(order.discount || 0) > 0 ? `<div class="summary-row"><span>Discount</span><strong>-${escapeHtml(money(Number(order.discount || 0)))}</strong></div>` : ''}
+          <div class="summary-row"><span>Saved Tax (GST)</span><strong>${escapeHtml(money(Number(order.tax || 0)))}</strong></div>
+        `}
         <div class="summary-row summary-grand"><span>Grand Total</span><strong>${escapeHtml(money(grandTotal))}</strong></div>
       </div>
     </div>
@@ -366,8 +372,12 @@ export function buildQuotationHtml(order, logoSrc, money) {
 </html>`
 }
 
-function triggerHiddenIframePrint(html) {
+function triggerHiddenIframePrint(html, suggestedTitle) {
+  const existing = document.getElementById('sst-print-frame')
+  if (existing) existing.remove()
+
   const iframe = document.createElement('iframe')
+  iframe.id = 'sst-print-frame'
   iframe.style.position = 'fixed'
   iframe.style.right = '0'
   iframe.style.bottom = '0'
@@ -386,12 +396,23 @@ function triggerHiddenIframePrint(html) {
   doc.write(html)
   doc.close()
 
+  const cleanup = () => {
+    window.clearTimeout(fallbackTimer)
+    iframe.remove()
+  }
+  const fallbackTimer = window.setTimeout(cleanup, 60000)
+
   const runPrint = () => {
+    const previousTitle = document.title
     try {
+      if (suggestedTitle) document.title = suggestedTitle
+      iframe.contentWindow?.addEventListener('afterprint', cleanup, { once: true })
       iframe.contentWindow?.focus()
       iframe.contentWindow?.print()
     } finally {
-      window.setTimeout(() => iframe.remove(), 2000)
+      window.setTimeout(() => {
+        if (suggestedTitle) document.title = previousTitle
+      }, 300)
     }
   }
 
@@ -415,12 +436,12 @@ function triggerHiddenIframePrint(html) {
 export async function printQuotation(order, logoSrc, money) {
   const resolvedLogo = await resolveLogoUrl(logoSrc)
   const html = buildQuotationHtml(order, resolvedLogo, money)
-  triggerHiddenIframePrint(html)
+  triggerHiddenIframePrint(html, `Quotation_${order.orderId || 'Bill'}`)
 }
 
 export async function downloadQuotationPdf(order, logoSrc, money) {
   const resolvedLogo = await resolveLogoUrl(logoSrc)
   const html = buildQuotationHtml(order, resolvedLogo, money)
   // Print dialog lets every browser save a vector-crisp PDF with identical layout.
-  triggerHiddenIframePrint(html)
+  triggerHiddenIframePrint(html, `Quotation_${order.orderId || 'Bill'}`)
 }

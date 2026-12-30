@@ -1981,6 +1981,10 @@ app.post('/api/management/products', requireAdmin, async (request, response, nex
     )
     response.status(201).json(product)
   } catch (error) {
+    if (error.code?.includes('CONSTRAINT') || String(error.message).includes('UNIQUE')) {
+      response.status(409).json({ error: 'A product with this Item code / SKU already exists.' })
+      return
+    }
     next(error)
   }
 })
@@ -1992,6 +1996,7 @@ app.put('/api/management/products/:id', requireAdmin, async (request, response, 
     const taxRate = Number(request.body.taxRate)
     const availabilityStatus = request.body.availabilityStatus || 'Available'
     const quantityOnHand = stockQuantity(request.body.quantityOnHand)
+    const rawSku = String(request.body.sku || '').trim().slice(0, 120)
     if (
       !Number.isFinite(price) ||
       price < 0 ||
@@ -2006,8 +2011,17 @@ app.put('/api/management/products/:id', requireAdmin, async (request, response, 
         status: 400,
       })
     }
-    const result = await db.run(
-      `UPDATE products SET name = ?, brand = ?, model = ?, description = ?, price = ?,
+    const existingProduct = await db.get(
+      'SELECT id, sku FROM products WHERE id = ?',
+      [request.params.id],
+    )
+    if (!existingProduct) {
+      response.status(404).json({ error: 'Product was not found.' })
+      return
+    }
+    const nextSku = rawSku || existingProduct.sku
+    await db.run(
+      `UPDATE products SET name = ?, brand = ?, model = ?, sku = ?, description = ?, price = ?,
         default_discount = ?, tax_percentage = ?, warranty_period = ?, availability_status = ?,
         quantity_on_hand = ?,
         updated_at = CURRENT_TIMESTAMP
@@ -2016,6 +2030,7 @@ app.put('/api/management/products/:id', requireAdmin, async (request, response, 
         text(request.body.name, 'Product name', 180),
         text(request.body.brand, 'Brand', 100),
         String(request.body.model || '').trim().slice(0, 120),
+        nextSku,
         String(request.body.description || '').trim().slice(0, 4000),
         price,
         defaultDiscount,
@@ -2026,12 +2041,12 @@ app.put('/api/management/products/:id', requireAdmin, async (request, response, 
         request.params.id,
       ],
     )
-    if (!result.changes) {
-      response.status(404).json({ error: 'Product was not found.' })
-      return
-    }
     response.json({ id: request.params.id })
   } catch (error) {
+    if (error.code?.includes('CONSTRAINT') || String(error.message).includes('UNIQUE')) {
+      response.status(409).json({ error: 'A product with this Item code / SKU already exists.' })
+      return
+    }
     next(error)
   }
 })
@@ -2128,6 +2143,10 @@ app.post('/api/management/services', requireAdmin, async (request, response, nex
     )
     response.status(201).json(service)
   } catch (error) {
+    if (error.code?.includes('CONSTRAINT') || String(error.message).includes('UNIQUE')) {
+      response.status(409).json({ error: 'A service with this name already exists.' })
+      return
+    }
     next(error)
   }
 })
@@ -2166,6 +2185,10 @@ app.put('/api/management/services/:id', requireAdmin, async (request, response, 
     }
     response.json({ id: request.params.id })
   } catch (error) {
+    if (error.code?.includes('CONSTRAINT') || String(error.message).includes('UNIQUE')) {
+      response.status(409).json({ error: 'A service with this name already exists.' })
+      return
+    }
     next(error)
   }
 })

@@ -6,7 +6,32 @@ body {
   margin: 0;
   min-width: 360px;
   min-height: 100vh;
-  background: var(--color-background);
+  background-color: var(--color-background);
+  background-image:
+    /* Top-right layered oval rings + soft depth fill */
+    radial-gradient(ellipse 50vw 40vw at 92% 10%, transparent 56%, rgba(0, 27, 61, 0.14) 56.2%, rgba(0, 27, 61, 0.14) 56.6%, transparent 56.8%),
+    radial-gradient(ellipse 39vw 31vw at 92% 10%, transparent 56%, rgba(0, 27, 61, 0.12) 56.2%, rgba(0, 27, 61, 0.12) 56.6%, transparent 56.8%),
+    radial-gradient(ellipse 28vw 22vw at 92% 10%, rgba(0, 27, 61, 0.06) 0%, rgba(0, 27, 61, 0.02) 60%, transparent 72%),
+    /* Mid-right floating soft oval accent */
+    radial-gradient(ellipse 18vw 11vw at 78% 60%, rgba(0, 27, 61, 0.055) 0%, rgba(0, 27, 61, 0.055) 55%, transparent 56%),
+    radial-gradient(ellipse 22vw 14vw at 78% 60%, transparent 55%, rgba(0, 27, 61, 0.11) 55.3%, rgba(0, 27, 61, 0.11) 55.8%, transparent 56.1%),
+    /* Center-left floating circle accent */
+    radial-gradient(circle at 22% 38%, rgba(255, 255, 255, 0.42) 0%, rgba(0, 27, 61, 0.045) 7vw, transparent 7.2vw),
+    radial-gradient(circle at 22% 38%, transparent 9vw, rgba(0, 27, 61, 0.11) 9.15vw, rgba(0, 27, 61, 0.11) 9.35vw, transparent 9.5vw),
+    /* Bottom-left triple concentric circle arcs */
+    radial-gradient(circle at 5% 88%, rgba(0, 27, 61, 0.06) 0%, transparent 15vw),
+    radial-gradient(circle at 5% 88%, transparent 16vw, rgba(0, 27, 61, 0.15) 16.15vw, rgba(0, 27, 61, 0.15) 16.35vw, transparent 16.5vw),
+    radial-gradient(circle at 5% 88%, transparent 23vw, rgba(0, 27, 61, 0.12) 23.15vw, rgba(0, 27, 61, 0.12) 23.35vw, transparent 23.5vw),
+    radial-gradient(circle at 5% 88%, transparent 30vw, rgba(0, 27, 61, 0.09) 30.15vw, rgba(0, 27, 61, 0.09) 30.35vw, transparent 30.5vw),
+    /* Crisper repeating dot texture */
+    radial-gradient(circle, rgba(0, 27, 61, 0.115) 1.25px, transparent 1.25px);
+  background-size:
+    100% 100%, 100% 100%, 100% 100%,
+    100% 100%, 100% 100%,
+    100% 100%, 100% 100%,
+    100% 100%, 100% 100%, 100% 100%, 100% 100%,
+    26px 26px;
+  background-attachment: fixed;
 }
 
 button,
@@ -2390,13 +2415,16 @@ td small {
   .about-page {
     width: min(100% - 36px, 760px);
   }
+
   .about-hero {
     grid-template-columns: 1fr;
   }
+
   .about-grid,
   .about-grid-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
   .about-mv-grid {
     grid-template-columns: 1fr;
   }
@@ -2407,6 +2435,7 @@ td small {
     width: calc(100% - 28px);
     padding: 30px 0 48px;
   }
+
   .about-grid,
   .about-grid-3 {
     grid-template-columns: 1fr;
@@ -2434,7 +2463,7 @@ td small {
   background: var(--color-sidebar);
 }
 
-.quotation-summary > div {
+.quotation-summary>div {
   display: flex;
   justify-content: space-between;
   gap: 16px;
@@ -2444,12 +2473,12 @@ td small {
   border-bottom: 1px solid var(--color-border);
 }
 
-.quotation-summary > div strong {
+.quotation-summary>div strong {
   color: var(--ink);
   white-space: nowrap;
 }
 
-.quotation-summary > .quotation-grand {
+.quotation-summary>.quotation-grand {
   background: var(--color-primary);
   color: #fff;
   font-weight: 700;
@@ -2457,7 +2486,7 @@ td small {
   border-bottom: 0;
 }
 
-.quotation-summary > .quotation-grand strong {
+.quotation-summary>.quotation-grand strong {
   color: #fff;
 }
 
@@ -2473,6 +2502,7 @@ td small {
   body,
   .app-shell {
     background: white;
+    background-image: none;
   }
 
   .confirmation-page {

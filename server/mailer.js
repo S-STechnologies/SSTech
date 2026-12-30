@@ -146,23 +146,23 @@ export async function sendAssignmentEmail({ to, employeeName, type, record }) {
   const htmlRows = rows
     .map(
       ([key, value]) =>
-        `<tr><td style="padding:8px 12px;border-bottom:1px solid #e5eaec;color:#71808a;font-size:13px;"><strong>${escapeHtml(key)}</strong></td><td style="padding:8px 12px;border-bottom:1px solid #e5eaec;color:#192b39;font-size:13px;">${escapeHtml(value)}</td></tr>`,
+        `<tr><td style="padding:8px 12px;border-bottom:1px solid #d4e6f2;color:#556b82;font-size:13px;"><strong>${escapeHtml(key)}</strong></td><td style="padding:8px 12px;border-bottom:1px solid #d4e6f2;color:#001b3d;font-size:13px;">${escapeHtml(value)}</td></tr>`,
     )
     .join('')
 
   const portalLink = config.appUrl
-    ? `<p style="margin:20px 0 0;"><a href="${escapeHtml(config.appUrl)}" style="display:inline-block;padding:10px 18px;background:#087e8b;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">Open Operations Portal</a></p>`
+    ? `<p style="margin:20px 0 0;"><a href="${escapeHtml(config.appUrl)}" style="display:inline-block;padding:10px 18px;background:#001b3d;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">Open Operations Portal</a></p>`
     : ''
 
   const html = `
-    <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#192b39;">
-      <h2 style="color:#087e8b;margin-bottom:8px;">New ${escapeHtml(label)} Assignment</h2>
+    <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#001b3d;">
+      <h2 style="color:#001b3d;margin-bottom:8px;">New ${escapeHtml(label)} Assignment</h2>
       <p style="font-size:14px;line-height:1.5;">Hello ${escapeHtml(greetingName)}, a ${escapeHtml(label.toLowerCase())} has been assigned to you.</p>
-      <table style="width:100%;border-collapse:collapse;margin:16px 0;border:1px solid #e5eaec;">
+      <table style="width:100%;border-collapse:collapse;margin:16px 0;border:1px solid #d4e6f2;">
         ${htmlRows}
       </table>
       ${portalLink}
-      <p style="margin-top:24px;font-size:12px;color:#71808a;">S.S. Technologies Operations Portal</p>
+      <p style="margin-top:24px;font-size:12px;color:#556b82;">S.S. Technologies Operations Portal</p>
     </div>
   `
 
@@ -210,23 +210,23 @@ export async function sendAdminNotificationEmail({ type, record }) {
   const htmlRows = rows
     .map(
       ([key, value]) =>
-        `<tr><td style="padding:8px 12px;border-bottom:1px solid #e5eaec;color:#71808a;font-size:13px;"><strong>${escapeHtml(key)}</strong></td><td style="padding:8px 12px;border-bottom:1px solid #e5eaec;color:#192b39;font-size:13px;">${escapeHtml(value)}</td></tr>`,
+        `<tr><td style="padding:8px 12px;border-bottom:1px solid #d4e6f2;color:#556b82;font-size:13px;"><strong>${escapeHtml(key)}</strong></td><td style="padding:8px 12px;border-bottom:1px solid #d4e6f2;color:#001b3d;font-size:13px;">${escapeHtml(value)}</td></tr>`,
     )
     .join('')
 
   const portalLink = config.appUrl
-    ? `<p style="margin:20px 0 0;"><a href="${escapeHtml(config.appUrl)}" style="display:inline-block;padding:10px 18px;background:#087e8b;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">Review &amp; Assign Employee</a></p>`
+    ? `<p style="margin:20px 0 0;"><a href="${escapeHtml(config.appUrl)}" style="display:inline-block;padding:10px 18px;background:#001b3d;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">Review &amp; Assign Employee</a></p>`
     : ''
 
   const html = `
-    <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#192b39;">
-      <h2 style="color:#087e8b;margin-bottom:8px;">New ${escapeHtml(label)} Received</h2>
+    <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;color:#001b3d;">
+      <h2 style="color:#001b3d;margin-bottom:8px;">New ${escapeHtml(label)} Received</h2>
       <p style="font-size:14px;line-height:1.5;">A new customer submission is waiting in the portal for assignment.</p>
-      <table style="width:100%;border-collapse:collapse;margin:16px 0;border:1px solid #e5eaec;">
+      <table style="width:100%;border-collapse:collapse;margin:16px 0;border:1px solid #d4e6f2;">
         ${htmlRows}
       </table>
       ${portalLink}
-      <p style="margin-top:24px;font-size:12px;color:#71808a;">S.S. Technologies Operations Portal</p>
+      <p style="margin-top:24px;font-size:12px;color:#556b82;">S.S. Technologies Operations Portal</p>
     </div>
   `
 
