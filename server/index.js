@@ -860,38 +860,6 @@ app.post('/api/tickets', upload.single('attachment'), async (request, response, 
   }
 })
 
-app.post('/api/enquiries', async (request, response, next) => {
-  try {
-    const customerName = text(request.body.customerName, 'Customer name', 120)
-    const email = emailAddress(request.body.email)
-    const phone = phoneNumber(request.body.phone)
-    const companyName =
-      typeof request.body.companyName === 'string'
-        ? request.body.companyName.trim().slice(0, 160)
-        : ''
-    const category = text(request.body.category, 'Query category', 100)
-    const subject = text(request.body.subject, 'Subject', 200)
-    const description = text(request.body.description, 'Query description', 10000)
-    const enquiryId = newRecordId('SST-QRY')
-    await db.transaction(async (tx) => {
-      const customerId = await upsertCustomer(tx, {
-        customerName,
-        companyName,
-        email,
-        phone,
-      })
-      await tx.run(
-        `INSERT INTO enquiries (id, customer_id, category, subject, description)
-        VALUES (?, ?, ?, ?, ?)`,
-        [enquiryId, customerId, category, subject, description],
-      )
-    })
-    response.status(201).json({ enquiryId })
-  } catch (error) {
-    next(error)
-  }
-})
-
 app.post('/api/orders', async (request, response, next) => {
   try {
     const customerName = text(request.body.customerName, 'Customer name', 120)
@@ -1041,17 +1009,6 @@ app.post('/api/orders', async (request, response, next) => {
           ],
         )
       }
-      await tx.run(
-        `INSERT INTO enquiries (id, customer_id, category, subject, description)
-        VALUES (?, ?, ?, ?, ?)`,
-        [
-          newRecordId('SST-QRY'),
-          id,
-          'Quote request',
-          `Quote request for ${productRows.map((item) => item.name).join(', ')}`,
-          `Service requested: ${serviceId}`,
-        ],
-      )
       return id
     })
 
@@ -1098,14 +1055,12 @@ app.get('/api/management/summary', async (_request, response, next) => {
       pendingOrders,
       openTickets,
       resolvedTickets,
-      newEnquiries,
       totalCustomers,
     ] = await Promise.all([
       count('SELECT COUNT(*) AS count FROM orders'),
       count("SELECT COUNT(*) AS count FROM orders WHERE status IN ('NEW', 'PROCESSING')"),
       count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Open', 'In Progress', 'Pending')"),
       count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Resolved', 'Closed')"),
-      count("SELECT COUNT(*) AS count FROM enquiries WHERE status = 'New'"),
       count('SELECT COUNT(*) AS count FROM customers'),
     ])
     response.json({
@@ -1113,7 +1068,6 @@ app.get('/api/management/summary', async (_request, response, next) => {
       pendingOrders,
       openTickets,
       resolvedTickets,
-      newEnquiries,
       totalCustomers,
     })
   } catch (error) {
@@ -1432,21 +1386,19 @@ const collectionQueries = {
       LEFT JOIN services s ON s.id = o.service_id
     ORDER BY o.created_at DESC LIMIT 250
   `,
-  enquiries: `
-    SELECT e.id, e.category, e.subject, e.description, e.status,
-      e.employee_remarks AS employeeRemarks, e.submitted_at AS submittedAt,
-      e.updated_at AS updatedAt, c.name AS customerName, c.company_name AS companyName,
-      c.email, c.contact_number AS phone
-    FROM enquiries e JOIN customers c ON c.id = e.customer_id
-    ORDER BY e.submitted_at DESC LIMIT 250
-  `,
   products: `
-    SELECT id, name, brand, model, sku, description, price,
-      default_discount AS defaultDiscount,
-      tax_percentage AS taxRate, warranty_period AS warrantyPeriod,
-      availability_status AS availabilityStatus,
-      quantity_on_hand AS quantityOnHand, created_at AS createdAt
-    FROM products ORDER BY name LIMIT 250
+    SELECT p.id, p.name, p.brand, p.model, p.sku, p.description, p.price,
+      p.default_discount AS defaultDiscount,
+      p.tax_percentage AS taxRate, p.warranty_period AS warrantyPeriod,
+      p.availability_status AS availabilityStatus,
+      p.quantity_on_hand AS quantityOnHand, p.created_at AS createdAt,
+      COUNT(DISTINCT CASE WHEN o.id IS NOT NULL AND o.status NOT IN ('CANCELLED', 'COMPLETED') THEN o.id END) AS activeOrderCount,
+      COUNT(DISTINCT CASE WHEN o.id IS NOT NULL AND o.status IN ('CANCELLED', 'COMPLETED') THEN o.id END) AS closedOrderCount
+    FROM products p
+    LEFT JOIN order_items oi ON oi.product_id = p.id
+    LEFT JOIN orders o ON o.id = oi.order_id
+    GROUP BY p.id
+    ORDER BY p.name LIMIT 250
   `,
   services: `
     SELECT id, name, description, category, price, status
@@ -1624,6 +1576,39 @@ app.post(
         response.status(404).json({ error: 'Employee account was not found.' })
         return
       }
+      const newPassword =
+        typeof request.body?.newPassword === 'string'
+          ? request.body.newPassword
+          : ''
+      if (newPassword) {
+        if (newPassword.length < 6 || newPassword.length > 256) {
+          response.status(400).json({ error: 'Password must be between 6 and 256 characters.' })
+          return
+        }
+        const { salt, hash } = hashEmployeePassword(newPassword)
+        await db.transaction(async (tx) => {
+          await tx.run(
+            `INSERT INTO employee_credentials
+              (employee_email, password_salt, password_hash)
+            VALUES (?, ?, ?)
+            ON CONFLICT(employee_email) DO UPDATE SET
+              password_salt = excluded.password_salt,
+              password_hash = excluded.password_hash,
+              updated_at = CURRENT_TIMESTAMP`,
+            [employee.email, salt, hash],
+          )
+          await tx.run(
+            'UPDATE employees SET is_active = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+            [id],
+          )
+          await tx.run(
+            'DELETE FROM employee_password_setup_tokens WHERE employee_email = ?',
+            [employee.email],
+          )
+        })
+        response.json({ passwordSet: true })
+        return
+      }
       const purpose = Number(employee.hasPassword) === 1 ? 'reset' : 'invite'
       const token = await db.transaction(async (tx) =>
         createPasswordSetupToken(tx, employee.email, request.session.employee.id, purpose),
@@ -1636,6 +1621,42 @@ app.post(
     }
   },
 )
+
+app.get('/api/management/orders/:id', requireEmployee, async (request, response, next) => {
+  try {
+    const order = await db.get(
+      `SELECT o.id AS orderId, o.status, o.assigned_employee AS assignedEmployee,
+        o.payment_terms AS paymentTerms, o.expected_delivery AS expectedDelivery,
+        o.delivery_address AS deliveryAddress, o.warranty_details AS warrantyDetails,
+        o.tracking_id AS trackingId, o.notes, o.subtotal, o.tax, o.discount,
+        o.total_amount AS total, o.created_at AS createdAt,
+        c.name AS customerName, c.company_name AS companyName, c.email,
+        c.contact_number AS phone, c.address AS address,
+        s.name AS serviceName
+      FROM orders o
+      JOIN customers c ON c.id = o.customer_id
+      LEFT JOIN services s ON s.id = o.service_id
+      WHERE o.id = ?`,
+      [request.params.id],
+    )
+    if (!order) {
+      response.status(404).json({ error: 'Order was not found.' })
+      return
+    }
+    const items = await db.all(
+      `SELECT oi.product_id AS id, p.name, p.brand, p.sku, p.warranty_period AS warrantyPeriod,
+        oi.quantity AS qty, oi.price, oi.tax_percentage AS taxRate, oi.discount
+      FROM order_items oi
+      JOIN products p ON p.id = oi.product_id
+      WHERE oi.order_id = ?
+      ORDER BY p.name`,
+      [request.params.id],
+    )
+    response.json({ ...order, items })
+  } catch (error) {
+    next(error)
+  }
+})
 
 app.get('/api/management/:collection', async (request, response, next) => {
   const query = collectionQueries[request.params.collection]
@@ -1906,28 +1927,6 @@ app.put('/api/management/orders/:id', async (request, response, next) => {
   }
 })
 
-app.put('/api/management/enquiries/:id', async (request, response, next) => {
-  try {
-    const status = text(request.body.status, 'Enquiry status', 40)
-    const employeeRemarks =
-      typeof request.body.employeeRemarks === 'string'
-        ? request.body.employeeRemarks.trim().slice(0, 4000)
-        : ''
-    const result = await db.run(
-      `UPDATE enquiries SET status = ?, employee_remarks = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?`,
-      [status, employeeRemarks, request.params.id],
-    )
-    if (!result.changes) {
-      response.status(404).json({ error: 'Enquiry was not found.' })
-      return
-    }
-    response.json({ status })
-  } catch (error) {
-    next(error)
-  }
-})
-
 app.post('/api/management/products', requireAdmin, async (request, response, next) => {
   try {
     const product = {
@@ -2038,6 +2037,7 @@ app.put('/api/management/products/:id', requireAdmin, async (request, response, 
 })
 
 app.delete('/api/management/products/:id', requireAdmin, async (request, response, next) => {
+  const force = request.query.force === 'true'
   try {
     const deleted = await db.transaction(async (tx) => {
       const product = await tx.get(
@@ -2046,21 +2046,37 @@ app.delete('/api/management/products/:id', requireAdmin, async (request, respons
       )
       if (!product) return false
 
-      const orderCount = Number(
-        (
-          await tx.get(
-            'SELECT COUNT(*) AS count FROM order_items WHERE product_id = ?',
-            [request.params.id],
-          )
-        ).count,
+      const counts = await tx.get(
+        `SELECT
+          COUNT(DISTINCT CASE WHEN o.status NOT IN ('CANCELLED', 'COMPLETED') THEN o.id END) AS activeOrderCount,
+          COUNT(DISTINCT CASE WHEN o.status IN ('CANCELLED', 'COMPLETED') THEN o.id END) AS closedOrderCount
+        FROM order_items oi
+        JOIN orders o ON o.id = oi.order_id
+        WHERE oi.product_id = ?`,
+        [request.params.id],
       )
-      if (orderCount > 0) {
+      const activeOrderCount = Number(counts?.activeOrderCount || 0)
+      const closedOrderCount = Number(counts?.closedOrderCount || 0)
+
+      if (activeOrderCount > 0) {
         throw Object.assign(
           new Error(
-            'This product is used by existing orders. Mark it Discontinued to keep order history.',
+            `Cannot delete this product because it is linked to ${activeOrderCount} active order(s). Cancel or complete those orders first, or mark it Discontinued.`,
           ),
           { status: 409 },
         )
+      }
+
+      if (closedOrderCount > 0) {
+        if (!force) {
+          throw Object.assign(
+            new Error(
+              `This product is linked to ${closedOrderCount} completed/cancelled order(s). Use Force Delete to remove it.`,
+            ),
+            { status: 409 },
+          )
+        }
+        await tx.run('DELETE FROM order_items WHERE product_id = ?', [request.params.id])
       }
 
       await tx.run('DELETE FROM products WHERE id = ?', [request.params.id])

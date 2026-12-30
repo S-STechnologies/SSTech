@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import companyLogo from './assets/company-logo.png'
-import { calculateQuoteSummary } from './data/portalData'
+import { calculateItemTotals, calculateQuoteSummary } from './data/portalData'
+import { downloadQuotationPdf, printQuotation } from './utils/quotationDocument'
 import './App.css'
 
 const emptySummary = {
@@ -8,7 +9,6 @@ const emptySummary = {
   pendingOrders: 0,
   openTickets: 0,
   resolvedTickets: 0,
-  newEnquiries: 0,
   totalCustomers: 0,
 }
 
@@ -71,7 +71,6 @@ function App() {
   const [cart, setCart] = useState([])
   const [activeOrder, setActiveOrder] = useState(null)
   const [activeTicket, setActiveTicket] = useState(null)
-  const [activeEnquiry, setActiveEnquiry] = useState(null)
   const [queue, setQueue] = useState('tickets')
   const [search, setSearch] = useState('')
   const [summary, setSummary] = useState(emptySummary)
@@ -94,6 +93,25 @@ function App() {
   const [newUser, setNewUser] = useState({ name: '', email: '', role: 'Employee' })
   const [setupError, setSetupError] = useState('')
   const [loading, setLoading] = useState(true)
+  const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deleteError, setDeleteError] = useState('')
+  const [resetTarget, setResetTarget] = useState(null)
+  const [adminPassword, setAdminPassword] = useState('')
+  const [resetError, setResetError] = useState('')
+
+  function beginSubmit() {
+    if (submittingRef.current) return false
+    submittingRef.current = true
+    setSubmitting(true)
+    return true
+  }
+
+  function endSubmit() {
+    submittingRef.current = false
+    setSubmitting(false)
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -204,7 +222,6 @@ function App() {
 
   const queues = [
     { id: 'tickets', label: 'Support tickets', count: summary.openTickets },
-    { id: 'enquiries', label: 'New enquiries', count: summary.newEnquiries },
     { id: 'orders', label: 'Orders', count: summary.totalOrders },
     { id: 'products', label: 'Products', count: products.length },
     { id: 'services', label: 'Services', count: services.length },
@@ -245,9 +262,11 @@ function App() {
 
   async function placeOrder(event) {
     event.preventDefault()
+    if (!beginSubmit()) return
     setFormError('')
     if (!cart.length) {
       setFormError('Add at least one product to continue.')
+      endSubmit()
       return
     }
     const form = new FormData(event.currentTarget)
@@ -277,53 +296,42 @@ function App() {
         customerName: String(form.get('customerName')),
         companyName: String(form.get('company')),
         email: String(form.get('email')),
+        phone: String(form.get('phone')),
+        address: String(form.get('address')),
         deliveryAddress: String(form.get('deliveryAddress')),
+        expectedDelivery: String(form.get('expectedDelivery') || ''),
+        notes: String(form.get('notes') || ''),
         paymentTerms: String(form.get('paymentTerm')),
         serviceName: services.find((service) => service.id === form.get('service'))?.name || '',
+        createdAt: new Date().toISOString(),
         items: orderedItems,
       })
       setCart([])
       window.scrollTo({ top: 0, behavior: 'smooth' })
     } catch (error) {
       setFormError(error.message)
+    } finally {
+      endSubmit()
     }
   }
 
-  function downloadOrder(order) {
-    const safe = (value) =>
-      String(value ?? '').replace(/[&<>"']/g, (character) => ({
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;',
-      })[character])
-    const rows = order.items
-      .map((item) => {
-        const total = calculateQuoteSummary([{
-          ...item,
-          qty: item.qty,
-          unitPrice: item.price,
-          taxRate: item.taxRate,
-          discount: item.discount || 0,
-        }]).grandTotal
-        return `<tr><td>${safe(item.name)}<br><small>${safe(item.sku)}</small></td><td>${item.qty}</td><td>${money(item.price)}</td><td>${money(total)}</td></tr>`
-      })
-      .join('')
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>Order ${safe(order.orderId)}</title><style>body{font:15px Arial,sans-serif;max-width:800px;margin:48px auto;color:#1c2b3a}header{border-bottom:2px solid #087e8b;padding-bottom:20px}h1{color:#087e8b}table{width:100%;border-collapse:collapse;margin:24px 0}th,td{text-align:left;padding:12px;border-bottom:1px solid #dce5e9}th{background:#f2f7f8}.total{text-align:right;font-size:20px;font-weight:bold}</style></head><body><header><h1>S S Technologies</h1><p>Order confirmation</p></header><h2>${safe(order.orderId)}</h2><p>Customer: ${safe(order.customerName)}<br>Company: ${safe(order.companyName)}<br>Email: ${safe(order.email)}<br>Delivery address: ${safe(order.deliveryAddress)}</p><table><thead><tr><th>Product</th><th>Qty</th><th>Unit price</th><th>Total incl. tax</th></tr></thead><tbody>${rows}</tbody></table><p class="total">Order total: ${money(order.total)}</p><p>Service: ${safe(order.serviceName)}<br>Payment: ${safe(order.paymentTerms)}</p></body></html>`
-    const file = new Blob([html], { type: 'text/html;charset=utf-8' })
-    const url = URL.createObjectURL(file)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `${order.orderId}.html`
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  async function downloadSavedOrderBill(orderId, mode = 'pdf') {
+    setDashboardError('')
+    try {
+      const fullOrder = await api(`/management/orders/${encodeURIComponent(orderId)}`)
+      if (mode === 'print') {
+        await printQuotation(fullOrder, companyLogo, money)
+      } else {
+        await downloadQuotationPdf(fullOrder, companyLogo, money)
+      }
+    } catch (error) {
+      setDashboardError(error.message)
+    }
   }
 
   async function raiseTicket(event) {
     event.preventDefault()
+    if (!beginSubmit()) return
     setFormError('')
     const form = new FormData(event.currentTarget)
     try {
@@ -338,22 +346,8 @@ function App() {
       window.scrollTo({ top: 0, behavior: 'smooth' })
     } catch (error) {
       setFormError(error.message)
-    }
-  }
-
-  async function submitEnquiry(event) {
-    event.preventDefault()
-    setFormError('')
-    const form = new FormData(event.currentTarget)
-    try {
-      const enquiry = await api('/enquiries', {
-        method: 'POST',
-        body: JSON.stringify(Object.fromEntries(form.entries())),
-      })
-      setActiveEnquiry(enquiry)
-      window.scrollTo({ top: 0, behavior: 'smooth' })
-    } catch (error) {
-      setFormError(error.message)
+    } finally {
+      endSubmit()
     }
   }
 
@@ -397,6 +391,7 @@ function App() {
 
   async function createManagedEmployee(event) {
     event.preventDefault()
+    if (!beginSubmit()) return
     setManagementError('')
     setManagementMessage('')
     setManagementLink('')
@@ -411,11 +406,14 @@ function App() {
       setManagementMessage('Account created. Share this one-time setup link securely; it expires in 24 hours.')
     } catch (error) {
       setManagementError(error.message)
+    } finally {
+      endSubmit()
     }
   }
 
-  async function saveManagedEmployee(id) {
-    if (!managementDraft || managementDraft.id !== id) return
+  async function saveManagedEmployee(event) {
+    const id = event?.currentTarget?.dataset?.id
+    if (!id || !managementDraft || managementDraft.id !== id || !beginSubmit()) return
     setManagementError('')
     setManagementMessage('')
     setManagementLink('')
@@ -443,22 +441,47 @@ function App() {
       setManagementMessage('Employee account updated.')
     } catch (error) {
       setManagementError(error.message)
+    } finally {
+      endSubmit()
     }
   }
 
-  async function createManagementSetupLink(id) {
+  function openResetPassword(user) {
+    setResetError('')
+    setAdminPassword('')
+    setResetTarget(user)
+  }
+
+  async function submitAdminPasswordReset(event) {
+    event.preventDefault()
+    if (!resetTarget || !beginSubmit()) return
+    setResetError('')
     setManagementError('')
     setManagementMessage('')
     setManagementLink('')
+    if (!adminPassword.trim()) {
+      setResetError('Enter a password in "Set Password by Admin" to continue.')
+      endSubmit()
+      return
+    }
+    if (adminPassword.length < 6) {
+      setResetError('Password must be at least 6 characters.')
+      endSubmit()
+      return
+    }
     try {
-      const result = await api(
-        `/management/employees/${encodeURIComponent(id)}/password-reset`,
-        { method: 'POST', body: JSON.stringify({}) },
+      await api(
+        `/management/employees/${encodeURIComponent(resetTarget.id)}/password-reset`,
+        { method: 'POST', body: JSON.stringify({ newPassword: adminPassword }) },
       )
-      setManagementLink(result.setupUrl)
-      setManagementMessage('One-time password setup link created. Share it securely; it expires in 24 hours.')
+      await refreshManagementUsers()
+      setManagementMessage(`Password updated for ${resetTarget.name} (${resetTarget.email}). They can log in immediately.`)
+      setResetTarget(null)
+      setAdminPassword('')
     } catch (error) {
-      setManagementError(error.message)
+      setResetError(error.message)
+    } finally {
+      endSubmit()
     }
   }
 
@@ -540,12 +563,12 @@ function App() {
 
   async function saveEdit(event) {
     event.preventDefault()
+    if (!beginSubmit()) return
     setEditError('')
     const { type, key, isNew, data } = editing
     const routes = {
       tickets: { path: `/management/tickets/${encodeURIComponent(key)}`, method: 'PUT' },
       orders: { path: `/management/orders/${encodeURIComponent(key)}`, method: 'PUT' },
-      enquiries: { path: `/management/enquiries/${encodeURIComponent(key)}`, method: 'PUT' },
       products: {
         path: isNew ? '/management/products' : `/management/products/${encodeURIComponent(key)}`,
         method: isNew ? 'POST' : 'PUT',
@@ -559,43 +582,38 @@ function App() {
     const payload =
       type === 'tickets'
         ? {
-            status: data.status,
-            assignedEmployee: data.assignedEmployee || '',
-            resolutionNotes: data.resolutionNotes || '',
-            response: data.response || '',
-          }
+          status: data.status,
+          assignedEmployee: data.assignedEmployee || '',
+          resolutionNotes: data.resolutionNotes || '',
+          response: data.response || '',
+        }
         : type === 'orders'
           ? {
-              status: data.status,
-              assignedEmployee: data.assignedEmployee || '',
-              trackingId: data.trackingId || '',
-            }
-          : type === 'enquiries'
+            status: data.status,
+            assignedEmployee: data.assignedEmployee || '',
+            trackingId: data.trackingId || '',
+          }
+          : type === 'products'
             ? {
-                status: data.status,
-                employeeRemarks: data.employeeRemarks || '',
-              }
-            : type === 'products'
-              ? {
-                  name: data.name || '',
-                  brand: data.brand || '',
-                  model: data.model || '',
-                  sku: data.sku || '',
-                  description: data.description || '',
-                  price: Number(data.price),
-                  defaultDiscount: Number(data.defaultDiscount || 0),
-                  taxRate: Number(data.taxRate),
-                  warrantyPeriod: data.warrantyPeriod || '',
-                  availabilityStatus: data.availabilityStatus || 'Available',
-                  quantityOnHand: Number(data.quantityOnHand ?? 0),
-                }
-              : {
-                  name: data.name || '',
-                  category: data.category || '',
-                  description: data.description || '',
-                  price: data.price ?? '',
-                  status: data.status || 'Active',
-                }
+              name: data.name || '',
+              brand: data.brand || '',
+              model: data.model || '',
+              sku: data.sku || '',
+              description: data.description || '',
+              price: Number(data.price),
+              defaultDiscount: Number(data.defaultDiscount || 0),
+              taxRate: Number(data.taxRate),
+              warrantyPeriod: data.warrantyPeriod || '',
+              availabilityStatus: data.availabilityStatus || 'Available',
+              quantityOnHand: Number(data.quantityOnHand ?? 0),
+            }
+            : {
+              name: data.name || '',
+              category: data.category || '',
+              description: data.description || '',
+              price: data.price ?? '',
+              status: data.status || 'Active',
+            }
     try {
       const saveResult = await api(route.path, {
         method: route.method,
@@ -607,7 +625,7 @@ function App() {
       } else if (saveResult?.emailSent === false) {
         setImportMessage('Assignment saved, but the notification email could not be sent (check email settings).')
       }
-      if (type === 'products') {
+      if (type === 'products' || type === 'orders') {
         setProducts(await api('/products'))
       } else if (type === 'services') {
         setServices(await api('/services'))
@@ -615,34 +633,66 @@ function App() {
       const nextRecords = await api(
         `/management/${queue}?q=${encodeURIComponent(search)}`,
       )
-      setRecordsByQueue((current) => ({ ...current, [queue]: nextRecords }))
+      setRecordsByQueue((current) => {
+        const next = { ...current, [queue]: nextRecords }
+        if (type === 'orders' && queue !== 'products') {
+          delete next.products
+        }
+        return next
+      })
       setSummary(await api('/management/summary'))
     } catch (error) {
       setEditError(error.message)
+    } finally {
+      endSubmit()
     }
   }
 
-  async function deleteProduct(product) {
-    if (!window.confirm(`Delete ${product.name}? Products used in orders cannot be deleted.`)) {
-      return
-    }
+  function openDeleteProduct(product) {
+    setDeleteError('')
+    setDeleteTarget(product)
+  }
+
+  async function confirmDeleteProduct(force = false) {
+    if (!deleteTarget || !beginSubmit()) return
+    setDeleteError('')
     setDashboardError('')
     try {
-      await api(`/management/products/${encodeURIComponent(product.id)}`, {
-        method: 'DELETE',
-      })
+      await api(
+        `/management/products/${encodeURIComponent(deleteTarget.id)}${force ? '?force=true' : ''}`,
+        { method: 'DELETE' },
+      )
       setRecordsByQueue((current) => ({
         ...current,
-        products: (current.products || []).filter((record) => record.id !== product.id),
+        products: (current.products || []).filter((record) => record.id !== deleteTarget.id),
       }))
       setProducts(await api('/products'))
+      setDeleteTarget(null)
     } catch (error) {
-      setDashboardError(error.message)
+      setDeleteError(error.message)
+      const freshProducts = await api(
+        `/management/products?q=${encodeURIComponent(queue === 'products' ? search : '')}`,
+      ).catch(() => null)
+      if (freshProducts) {
+        setRecordsByQueue((current) => ({ ...current, products: freshProducts }))
+        const updatedTarget = freshProducts.find((item) => item.id === deleteTarget.id)
+        if (updatedTarget) setDeleteTarget(updatedTarget)
+      }
+    } finally {
+      endSubmit()
     }
   }
 
   function renderClientOrder() {
     if (activeOrder) {
+      const normalizedQuoteItems = activeOrder.items.map((item) => ({
+        ...item,
+        qty: Number(item.qty || 1),
+        unitPrice: Number(item.price ?? item.unitPrice ?? 0),
+        taxRate: Number(item.taxRate || 0),
+        discount: Number(item.discount || 0),
+      }))
+      const quoteTotals = calculateQuoteSummary(normalizedQuoteItems)
       return (
         <section className="confirmation-page">
           <div className="confirmation-banner">
@@ -655,29 +705,54 @@ function App() {
           </div>
           <article className="panel order-detail-panel">
             <div className="panel-heading">
-              <div><span className="eyebrow">REQUEST REFERENCE</span><h2>{activeOrder.orderId}</h2></div>
+              <div><span className="eyebrow">QUOTATION REFERENCE</span><h2>{activeOrder.orderId}</h2></div>
               <span className="status-pill">{activeOrder.status}</span>
             </div>
-            <div className="order-items">
-              {activeOrder.items.map((item) => (
-                <div className="order-item" key={item.id}>
-                  <span className="product-icon">▦</span>
-                  <span className="product-copy"><strong>{item.name}</strong><small>{item.sku} · Qty {item.qty}</small></span>
-                  <strong>{money(calculateQuoteSummary([{
-                    ...item,
-                    qty: item.qty,
-                    unitPrice: item.price,
-                    taxRate: item.taxRate,
-                    discount: item.discount || 0,
-                  }]).grandTotal)}</strong>
-                </div>
-              ))}
+            <div className="table-wrap quotation-preview-wrap">
+              <table className="quotation-table">
+                <thead>
+                  <tr>
+                    <th>Company Product Name</th>
+                    <th className="num">QTY</th>
+                    <th className="num">Unit Price</th>
+                    <th className="num">GST %</th>
+                    <th className="num">Taxable Amount</th>
+                    <th className="num">Tax Amount</th>
+                    <th className="num">Total Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {normalizedQuoteItems.map((item) => {
+                    const line = calculateItemTotals(item)
+                    return (
+                      <tr key={item.id}>
+                        <td>
+                          <strong>{item.name}</strong>
+                          <small>{[item.brand, item.sku].filter(Boolean).join(' · ')}{item.discount > 0 ? ` · Discount: -${money(item.discount)}` : ''}</small>
+                        </td>
+                        <td className="num">{item.qty}</td>
+                        <td className="num">{money(item.unitPrice)}</td>
+                        <td className="num">{item.taxRate}%</td>
+                        <td className="num">{money(line.taxableAmount)}</td>
+                        <td className="num">{money(line.taxAmount)}</td>
+                        <td className="num"><strong>{money(line.total)}</strong></td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
             </div>
-            <div className="grand-total"><span>Estimated total (incl. tax)</span><strong>{money(activeOrder.total)}</strong></div>
+            <div className="quotation-summary">
+              <div><span>Subtotal</span><strong>{money(quoteTotals.subtotal)}</strong></div>
+              {quoteTotals.totalDiscount > 0 && <div><span>Discount</span><strong>-{money(quoteTotals.totalDiscount)}</strong></div>}
+              <div><span>Total Taxable Amount</span><strong>{money(quoteTotals.totalTaxable)}</strong></div>
+              <div><span>Total Tax (GST)</span><strong>{money(quoteTotals.totalTax)}</strong></div>
+              <div className="quotation-grand"><span>Grand Total</span><strong>{money(quoteTotals.grandTotal)}</strong></div>
+            </div>
             <p className="detail-service">Service: {activeOrder.serviceName} · Payment: {activeOrder.paymentTerms}</p>
             <div className="button-row">
-              <button className="button button-primary" onClick={() => downloadOrder(activeOrder)}>Download order</button>
-              <button className="button button-secondary" onClick={() => window.print()}>Print</button>
+              <button className="button button-primary" onClick={() => downloadQuotationPdf(activeOrder, companyLogo, money)}>Download PDF</button>
+              <button className="button button-secondary" onClick={() => printQuotation(activeOrder, companyLogo, money)}>Print</button>
               <button className="text-button" onClick={() => setActiveOrder(null)}>Submit another quote request</button>
             </div>
           </article>
@@ -757,7 +832,7 @@ function App() {
             {formError && <p className="form-error" role="alert">{formError}</p>}
             <div className="submit-row">
               <span><span className="secure-dot">✓</span> Your information is sent securely to our team</span>
-              <button className="button button-primary" type="submit">Request my quote <span aria-hidden="true">→</span></button>
+              <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? 'Submitting…' : 'Request my quote'} <span aria-hidden="true">→</span></button>
             </div>
           </form>
           <aside className="order-aside">
@@ -790,9 +865,6 @@ function App() {
             </article>
             <button className="ticket-link-card" onClick={() => { setClientMode('support'); setFormError('') }}>
               <span className="ticket-link-icon">?</span><span><strong>Technical support</strong><small>Raise a ticket with our team</small></span><span aria-hidden="true">→</span>
-            </button>
-            <button className="ticket-link-card" onClick={() => { setActiveEnquiry(null); setClientMode('enquiry'); setFormError('') }}>
-              <span className="ticket-link-icon">i</span><span><strong>Pre-sales enquiry</strong><small>Ask us before placing an order</small></span><span aria-hidden="true">→</span>
             </button>
           </aside>
         </div>
@@ -847,49 +919,8 @@ function App() {
           {formError && <p className="form-error" role="alert">{formError}</p>}
           <div className="submit-row">
             <span><span className="secure-dot">✓</span> Your ticket is visible only to authorized employees</span>
-            <button className="button button-primary" type="submit">Submit support ticket <span aria-hidden="true">→</span></button>
+            <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? 'Submitting…' : 'Submit support ticket'} <span aria-hidden="true">→</span></button>
           </div>
-        </form>
-      </section>
-    )
-  }
-
-  function renderEnquiry() {
-    if (activeEnquiry) {
-      return (
-        <section className="support-page">
-          <div className="support-confirmation panel">
-            <span className="success-mark">✓</span>
-            <p className="eyebrow">ENQUIRY RECEIVED</p>
-            <h1>Thanks for reaching out.</h1>
-            <p>Our team will contact you about your enquiry.</p>
-            <div className="support-reference"><span>Query reference</span><strong>{activeEnquiry.enquiryId}</strong></div>
-            <button className="button button-secondary" onClick={() => { setActiveEnquiry(null); setClientMode('order') }}>Return to the order desk</button>
-          </div>
-        </section>
-      )
-    }
-    return (
-      <section className="support-page">
-        <div className="support-page-heading">
-          <p className="eyebrow">S S Technologies · PRE-SALES</p>
-          <h1>How can we help you plan?</h1>
-          <p>Send a general enquiry before placing an order and our team will get back to you.</p>
-        </div>
-        <form className="panel support-form" onSubmit={submitEnquiry}>
-          <div className="field-grid">
-            <label className="field-label">Customer name <span>*</span><input name="customerName" autoComplete="name" required /></label>
-            <label className="field-label">Email address <span>*</span><input name="email" type="email" autoComplete="email" required /></label>
-            <label className="field-label">Contact number <span>*</span><input name="phone" type="tel" autoComplete="tel" required /></label>
-            <label className="field-label">Company name<input name="companyName" autoComplete="organization" /></label>
-            <label className="field-label">Query category <span>*</span>
-              <select name="category" defaultValue="" required><option value="" disabled>Select a category</option><option>Products</option><option>Services</option><option>Pricing</option><option>Availability</option><option>Other</option></select>
-            </label>
-            <label className="field-label field-wide">Subject <span>*</span><input name="subject" required maxLength="200" /></label>
-            <label className="field-label field-wide">Your question <span>*</span><textarea name="description" rows="6" required maxLength="10000" /></label>
-          </div>
-          {formError && <p className="form-error" role="alert">{formError}</p>}
-          <div className="submit-row"><span>We’ll reply using the contact details provided.</span><button className="button button-primary" type="submit">Send enquiry <span aria-hidden="true">→</span></button></div>
         </form>
       </section>
     )
@@ -901,7 +932,7 @@ function App() {
         <section className="login-page">
           <div className="login-art">
             <span className="login-orbit orbit-one" /><span className="login-orbit orbit-two" />
-            <div className="login-art-content"><img className="login-art-logo" src={companyLogo} alt="" /><p className="eyebrow">S S Technologies</p><h2>Great service<br />starts <span>behind the scenes.</span></h2><p>One place to keep every customer promise moving.</p><div className="login-mini-stat"><span>✦</span><div><strong>Operations portal</strong><small>Orders · Support · Enquiries</small></div></div></div>
+            <div className="login-art-content"><img className="login-art-logo" src={companyLogo} alt="" /><p className="eyebrow">S S Technologies</p><h2>Great Technology<br />That <span>Moves You Forward</span></h2><p>One place to keep every customer promise moving.</p><div className="login-mini-stat"><span>✦</span><div><strong>Operations portal</strong><small>Orders · Support</small></div></div></div>
           </div>
           <div className="login-panel">
             <p className="eyebrow">EMPLOYEE ACCESS</p>
@@ -924,7 +955,7 @@ function App() {
       ['Pending orders', summary.pendingOrders, 'orders'],
       ['Open tickets', summary.openTickets, 'tickets'],
       ['Resolved tickets', summary.resolvedTickets, 'tickets'],
-      ['New enquiries', summary.newEnquiries, 'enquiries'],
+      ['Customers', summary.totalCustomers || 0, 'customers'],
     ]
     const canManageCatalog = employee.role === 'Admin'
     const records = recordsByQueue[queue] || []
@@ -944,7 +975,7 @@ function App() {
           ))}
         </div>
         <section className="panel queue-panel">
-          <div className="queue-header"><div><p className="eyebrow">WORKSPACE</p><h2>{queues.find((item) => item.id === queue)?.label}</h2></div><label className="queue-search"><span className="sr-only">Search {queue}</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={`Search ${queue}…`} /></label></div>
+          <div className="queue-header"><div><p className="eyebrow">WORKSPACE</p><h2>{queues.find((item) => item.id === queue)?.label}</h2></div><label className="queue-search"><span className="sr-only">Search {queue}</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={queue === 'products' ? 'Search products by name, brand, model, SKU…' : queue === 'customers' ? 'Search customers by name, company, email, phone…' : `Search ${queue}…`} /></label></div>
           <div className="queue-tabs" role="tablist">
             {queues.map((item) => (
               <button role="tab" aria-selected={queue === item.id} className={queue === item.id ? 'queue-tab selected' : 'queue-tab'} key={item.id} onClick={() => { setQueue(item.id); setSearch('') }}>
@@ -962,17 +993,12 @@ function App() {
             )}
             {queue === 'orders' && (
               <table><thead><tr><th>Order</th><th>Customer</th><th>Delivery</th><th>Total</th><th>Status</th><th /></tr></thead><tbody>
-                {records.map((order) => <tr key={order.id}><td><strong>{order.id}</strong><small>{order.createdAt ? new Date(order.createdAt).toLocaleDateString() : '—'}</small></td><td><strong>{order.customerName}</strong><small>{order.companyName}</small></td><td>{order.itemsSummary || order.deliveryAddress}</td><td>{money(order.totalAmount)}</td><td><span className={`status-pill status-${(order.status || 'new').toLowerCase()}`}>{order.status || 'NEW'}</span></td><td><button className="table-action" onClick={() => startEditing('orders', order)}>Edit</button></td></tr>)}
-              </tbody></table>
-            )}
-            {queue === 'enquiries' && (
-              <table><thead><tr><th>Query</th><th>Customer</th><th>Category</th><th>Subject</th><th>Status</th><th /></tr></thead><tbody>
-                {records.map((enquiry) => <tr key={enquiry.id}><td><strong>{enquiry.id}</strong><small>{enquiry.submittedAt ? new Date(enquiry.submittedAt).toLocaleDateString() : '—'}</small></td><td><strong>{enquiry.customerName}</strong><small>{enquiry.email}</small></td><td>{enquiry.category}</td><td>{enquiry.subject}</td><td><span className="status-pill">{enquiry.status}</span></td><td><button className="table-action" onClick={() => startEditing('enquiries', enquiry)}>Respond</button></td></tr>)}
+                {records.map((order) => <tr key={order.id}><td><strong>{order.id}</strong><small>{order.createdAt ? new Date(order.createdAt).toLocaleDateString() : '—'}</small></td><td><strong>{order.customerName}</strong><small>{order.companyName}</small></td><td>{order.itemsSummary || order.deliveryAddress}</td><td>{money(order.totalAmount)}</td><td><span className={`status-pill status-${(order.status || 'new').toLowerCase()}`}>{order.status || 'NEW'}</span></td><td><button className="table-action" onClick={() => startEditing('orders', order)}>Edit</button><button className="table-action" onClick={() => downloadSavedOrderBill(order.id, 'pdf')}>Bill / PDF</button></td></tr>)}
               </tbody></table>
             )}
             {queue === 'products' && (
               <table><thead><tr><th>Product</th><th>Brand / model</th><th>SKU</th><th>Price</th><th>Stock</th><th>Availability</th><th /></tr></thead><tbody>
-                {records.map((product) => <tr key={product.id}><td><strong>{product.name}</strong><small>{product.description}</small></td><td>{product.brand} {product.model}</td><td>{product.sku}</td><td>{money(product.price)}</td><td>{product.quantityOnHand}</td><td>{product.availabilityStatus}</td><td>{canManageCatalog && <><button className="table-action" onClick={() => startEditing('products', product)}>Edit</button><button className="table-action" onClick={() => deleteProduct(product)}>Delete</button></>}</td></tr>)}
+                {records.map((product) => <tr key={product.id}><td><strong>{product.name}</strong><small>{product.description}</small></td><td>{product.brand} {product.model}</td><td>{product.sku}</td><td>{money(product.price)}</td><td>{product.quantityOnHand}</td><td>{product.availabilityStatus}</td><td>{canManageCatalog && <><button className="table-action" onClick={() => startEditing('products', product)}>Edit</button><button className="table-action" onClick={() => openDeleteProduct(product)}>Delete</button></>}</td></tr>)}
               </tbody></table>
             )}
             {queue === 'services' && (
@@ -991,7 +1017,8 @@ function App() {
           <div className="queue-tabs dashboard-actions">
             {canManageCatalog && <button className="button button-secondary" onClick={() => startEditing(queue, null)} disabled={!['products', 'services'].includes(queue)}>Add {queue === 'products' ? 'product' : 'service'}</button>}
             {canManageCatalog && <button className="button button-secondary" onClick={importBrowserData}>Import saved browser records</button>}
-            <button className="button button-secondary" onClick={() => { setSearch(''); setQueue('customers') }}>Customer database</button>
+            <button className="button button-secondary" onClick={() => { setSearch(''); setQueue('products') }}>Search product</button>
+            <button className="button button-secondary" onClick={() => { setSearch(''); setQueue('customers') }}>Search customer</button>
           </div>
         </section>
       </section>
@@ -1030,7 +1057,7 @@ function App() {
             <label className="field-label">Name<input value={newUser.name} onChange={(event) => setNewUser({ ...newUser, name: event.target.value })} maxLength="120" required /></label>
             <label className="field-label">Email<input type="email" value={newUser.email} onChange={(event) => setNewUser({ ...newUser, email: event.target.value })} maxLength="254" required /></label>
             <label className="field-label">Role<select value={newUser.role} onChange={(event) => setNewUser({ ...newUser, role: event.target.value })}><option>Employee</option><option>Admin</option></select></label>
-            <button className="button button-primary" type="submit">Create account</button>
+            <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? 'Creating…' : 'Create account'}</button>
           </form>
           <p className="security-note">The user chooses their own password using a one-time setup link. No password is generated or displayed here.</p>
         </section>
@@ -1055,11 +1082,11 @@ function App() {
                         <td>{new Date(`${user.createdAt.replace(' ', 'T')}Z`).toLocaleDateString()}</td>
                         <td className="account-actions">
                           {draft ? <>
-                            <button className="table-action" onClick={() => saveManagedEmployee(user.id)}>Save</button>
-                            <button className="table-action" onClick={() => setManagementDraft(null)}>Cancel</button>
+                            <button className="table-action" data-id={user.id} onClick={saveManagedEmployee} disabled={submitting}>{submitting ? 'Saving…' : 'Save'}</button>
+                            <button className="table-action" onClick={() => setManagementDraft(null)} disabled={submitting}>Cancel</button>
                           </> : <>
                             <button className="table-action" onClick={() => setManagementDraft({ id: user.id, name: user.name, email: user.email, role: user.role, isActive: Boolean(user.isActive) })}>Edit</button>
-                            <button className="table-action" onClick={() => createManagementSetupLink(user.id)}>{user.hasPassword ? 'Reset password' : 'Setup link'}</button>
+                            <button className="table-action" onClick={() => openResetPassword(user)}>Reset password</button>
                           </>}
                         </td>
                       </tr>
@@ -1075,21 +1102,214 @@ function App() {
     )
   }
 
+  function renderAbout() {
+    const strengths = [
+      {
+        title: 'Customer-Centric Approach',
+        text: 'Solutions designed around your business requirements.',
+      },
+      {
+        title: 'Reliable IT Support',
+        text: 'Dependable technical assistance to keep your operations running smoothly.',
+      },
+      {
+        title: 'Quality Products',
+        text: 'Hardware products from established technology brands.',
+      },
+      {
+        title: 'Technical Expertise',
+        text: 'Professional knowledge across IT infrastructure, security and technology solutions.',
+      },
+      {
+        title: 'Customized Solutions',
+        text: 'Flexible services that adapt to your organization’s needs.',
+      },
+      {
+        title: 'Long-Term Partnership',
+        text: 'Building lasting relationships through trust, transparency and consistent service.',
+      },
+    ]
+
+    const expertise = [
+      {
+        num: '01',
+        title: 'Information Technology Services',
+        text: 'Comprehensive IT solutions designed to improve business operations, infrastructure and technology management.',
+      },
+      {
+        num: '02',
+        title: 'Server & Network Security',
+        text: 'Security-focused solutions to help protect business infrastructure, networks and critical information.',
+      },
+      {
+        num: '03',
+        title: 'Patch Management',
+        text: 'Regular software updates and patch management to improve system security, stability and performance.',
+      },
+      {
+        num: '04',
+        title: 'IT Infrastructure Management',
+        text: 'Efficient management and support of IT infrastructure to ensure smooth and reliable business operations.',
+      },
+      {
+        num: '05',
+        title: 'Hardware & IT Products',
+        text: 'Reliable IT hardware and technology products to meet business and organizational requirements.',
+      },
+      {
+        num: '06',
+        title: 'Software Development & IT Consulting',
+        text: 'Technology-driven solutions and professional guidance to help businesses address their IT challenges.',
+      },
+    ]
+
+    return (
+      <section className="about-page">
+        <div className="page-intro">
+          <div>
+            <p className="eyebrow">ABOUT US</p>
+            <h1>Thoughtful Technology. <span>Reliable Solutions.</span></h1>
+            <p>Your Trusted Partner in IT Services &amp; Technology Solutions</p>
+          </div>
+          <div className="intro-badge">
+            <span>20+</span>
+            <div><strong>Years of Experience</strong><small>Committed to innovation</small></div>
+          </div>
+        </div>
+
+        <article className="panel about-lead">
+          <p>
+            S.S. Technologies is a trusted IT services and technology solutions provider, delivering reliable IT infrastructure, cybersecurity, software solutions, IT consulting and hardware products to businesses.
+          </p>
+          <p>
+            We help organizations simplify their IT operations, strengthen security, improve performance and embrace digital transformation through practical, innovative and customized technology solutions.
+          </p>
+          <p>
+            With a customer-first approach and a commitment to quality, we focus on building long-term business relationships by providing dependable services, professional expertise and solutions tailored to every client’s requirements.
+          </p>
+        </article>
+
+        <div className="about-hero panel">
+          <div className="about-hero-copy">
+            <p className="eyebrow">WHO WE ARE</p>
+            <h2>20 Years of Experience. A Commitment to Innovation.</h2>
+            <p>
+              For over two decades, S.S. Technologies has been committed to delivering dependable IT services and quality hardware solutions that help businesses operate efficiently and grow with confidence.
+            </p>
+            <p>
+              What began with a vision to provide better technology solutions has evolved into a business focused on supporting the changing IT needs of modern organizations.
+            </p>
+            <p>
+              Over the years, we have expanded our capabilities across IT infrastructure management, server security, cybersecurity, software development, hardware supply, patch management and IT consulting.
+            </p>
+            <p>
+              <strong>Our goal is simple:</strong> to make technology work better for your business.
+            </p>
+            <p>
+              We understand that every organization has different technology requirements. That’s why we focus on understanding our clients’ needs and delivering solutions that are practical, scalable and reliable.
+            </p>
+            <p>
+              Through our industry partnerships, technical expertise and customer-focused approach, we aim to provide quality products and services that create lasting value. Today, we continue our journey with the same commitment to innovation, reliability and customer satisfaction.
+            </p>
+          </div>
+          <div className="about-hero-brand">
+            <img className="about-logo" src={companyLogo} alt="S S Technologies" />
+            <div className="about-contact-card">
+              <strong>Contact Details</strong>
+              <a href="tel:02240066213">022-40066213</a>
+              <a href="tel:+917718953563">+91 7718953563</a>
+              <a href="mailto:info@s-stechnologies.com">info@s-stechnologies.com</a>
+              <a href="https://s-stechnologies.com" target="_blank" rel="noreferrer">https://s-stechnologies.com</a>
+            </div>
+          </div>
+        </div>
+
+        <section className="about-section">
+          <div className="about-section-heading">
+            <p className="eyebrow">WHY CHOOSE US</p>
+            <h2>Your Business Deserves the Right Technology Partner.</h2>
+            <p>
+              At S.S. Technologies, we believe that successful technology solutions are built on trust, expertise and consistent support. We work closely with our clients to understand their challenges and provide solutions that support their business goals.
+            </p>
+          </div>
+          <div className="about-grid about-grid-3">
+            {strengths.map((item) => (
+              <article className="panel about-card" key={item.title}>
+                <span className="about-check" aria-hidden="true">✓</span>
+                <h3>{item.title}</h3>
+                <p>{item.text}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <section className="about-section">
+          <div className="about-section-heading">
+            <p className="eyebrow">OUR EXPERTISE</p>
+            <h2>Complete IT Solutions for Your Business</h2>
+          </div>
+          <div className="about-grid about-grid-3">
+            {expertise.map((item) => (
+              <article className="panel about-card" key={item.num}>
+                <span className="step-number">{item.num}</span>
+                <h3>{item.title}</h3>
+                <p>{item.text}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        <div className="about-mv-grid">
+          <article className="panel about-card about-mv-card">
+            <p className="eyebrow">OUR MISSION</p>
+            <p>
+              To empower businesses with reliable, innovative and cost-effective IT solutions that improve productivity, strengthen security and support sustainable growth.
+            </p>
+          </article>
+          <article className="panel about-card about-mv-card">
+            <p className="eyebrow">OUR VISION</p>
+            <p>
+              To become a trusted technology partner for businesses by delivering meaningful innovation, dependable services and long-term value.
+            </p>
+          </article>
+        </div>
+
+        <section className="about-cta">
+          <p className="eyebrow">LET’S BUILD A SMARTER FUTURE TOGETHER</p>
+          <h2>Ready to move your business forward?</h2>
+          <p>
+            Looking for reliable IT services, quality hardware products or professional technology support?
+            S.S. Technologies is ready to help your business move forward with the right technology solutions.
+          </p>
+          <p className="about-cta-tagline">Thoughtful Technology. Reliable Solutions.</p>
+          <div className="about-cta-meta">
+            <span><strong>Email:</strong> <a href="mailto:info@s-stechnologies.com">info@s-stechnologies.com</a></span>
+            <span><strong>Website:</strong> <a href="https://s-stechnologies.com" target="_blank" rel="noreferrer">https://s-stechnologies.com</a></span>
+          </div>
+          <div className="button-row about-cta-actions">
+            <button className="button about-cta-btn-light" onClick={() => { setSection('orders'); setClientMode('order'); setFormError('') }}>Request a quote <span aria-hidden="true">→</span></button>
+            <button className="button about-cta-btn-outline" onClick={() => { setSection('orders'); setClientMode('support'); setActiveTicket(null); setFormError('') }}>Raise a support ticket</button>
+          </div>
+        </section>
+      </section>
+    )
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
-        <a className="brand" href="#home" onClick={(event) => { event.preventDefault(); setSection('orders'); setClientMode('order'); setActiveOrder(null); setActiveTicket(null); setActiveEnquiry(null) }} aria-label="S S Technologies">
+        <a className="brand" href="#home" onClick={(event) => { event.preventDefault(); setSection('orders'); setClientMode('order'); setActiveOrder(null); setActiveTicket(null) }} aria-label="S S Technologies">
           <img className="company-logo" src={companyLogo} alt="" />
           <span>S S Technologies<span className="brand-light"></span><small>Computer Sales Service, AMC, Networking</small></span>
         </a>
         <nav className="main-nav" aria-label="Main navigation">
           <button className={section === 'orders' && clientMode === 'order' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('order'); setFormError('') }}>Order desk</button>
           <button className={section === 'orders' && clientMode === 'support' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('support'); setActiveTicket(null); setFormError('') }}>Ticket</button>
+          <button className={section === 'about' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('about'); setFormError('') }}>About Us</button>
           <button className={section === 'employees' ? 'nav-link active' : 'nav-link'} onClick={() => setSection('employees')}>Employees</button>
           {employee?.role === 'Admin' && <button className={section === 'user-management' ? 'nav-link active' : 'nav-link'} onClick={() => { setManagementLoading(true); setSection('user-management') }}>User Management</button>}
         </nav>
         <div className="header-right">
-          <span className="support-line">Need help? <strong><a href="tel:+917718953563">+91 7718953563</a></strong><strong><a href="tel:02240066213">022-40066213</a></strong></span>
           {employee ? (
             <button className="account-button" onClick={signOut}><span className="avatar">{employee.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</span><span>{employee.name} <small>Sign out</small></span></button>
           ) : (
@@ -1102,7 +1322,7 @@ function App() {
         {!loading && setupToken && renderPasswordSetup()}
         {!loading && !setupToken && section === 'orders' && clientMode === 'order' && renderClientOrder()}
         {!loading && !setupToken && section === 'orders' && clientMode === 'support' && renderSupport()}
-        {!loading && !setupToken && section === 'orders' && clientMode === 'enquiry' && renderEnquiry()}
+        {!loading && !setupToken && section === 'about' && renderAbout()}
         {!loading && !setupToken && section === 'employees' && renderEmployeeDashboard()}
         {!loading && !setupToken && section === 'user-management' && renderEmployeeManagement()}
       </main>
@@ -1147,11 +1367,6 @@ function App() {
               </label>
               <label className="field-label">Tracking ID<input value={editing.data.trackingId || ''} onChange={(event) => setEditField('trackingId', event.target.value)} /></label>
             </>}
-            {editing.type === 'enquiries' && <>
-              <div className="ticket-description"><strong>{editing.data.customerName} · {editing.data.category}</strong><p>{editing.data.description}</p></div>
-              <label className="field-label">Enquiry status<select value={editing.data.status} onChange={(event) => setEditField('status', event.target.value)}>{['New', 'In Progress', 'Responded', 'Closed'].map((status) => <option key={status}>{status}</option>)}</select></label>
-              <label className="field-label">Employee remarks<textarea rows="4" value={editing.data.employeeRemarks || ''} onChange={(event) => setEditField('employeeRemarks', event.target.value)} /></label>
-            </>}
             {editing.type === 'products' && <>
               <label className="field-label">Product name <span>*</span><input required value={editing.data.name || ''} onChange={(event) => setEditField('name', event.target.value)} /></label>
               <div className="field-grid">
@@ -1175,11 +1390,76 @@ function App() {
               <label className="field-label">Status<select value={editing.data.status || 'Active'} onChange={(event) => setEditField('status', event.target.value)}><option>Active</option><option>Inactive</option></select></label>
             </>}
             {editError && <p className="form-error" role="alert">{editError}</p>}
-            <div className="modal-actions"><button className="button button-secondary" type="button" onClick={() => setEditing(null)}>Cancel</button><button className="button button-primary" type="submit">Save changes</button></div>
+            <div className="modal-actions"><button className="button button-secondary" type="button" onClick={() => setEditing(null)} disabled={submitting}>Cancel</button><button className="button button-primary" type="submit" disabled={submitting}>{submitting ? 'Saving…' : 'Save changes'}</button></div>
           </form>
         </div>
       )}
-      <footer className="site-footer"><div className="footer-left"><div className="footer-brand"><img className="footer-logo" src={companyLogo} alt="" /><strong>S S Technologies<span> </span></strong></div><a className="footer-email" href="mailto:info@s-stechnologies.com">info@s-stechnologies.com</a></div><span className="footer-tagline">Thoughtful technology.</span><span className="footer-copy">© {new Date().getFullYear()} S S Technologies</span></footer>
+      {deleteTarget && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !submitting) setDeleteTarget(null) }}>
+          <div className="edit-modal">
+            <button className="modal-close" type="button" aria-label="Close" onClick={() => setDeleteTarget(null)} disabled={submitting}>×</button>
+            <p className="eyebrow">DELETE PRODUCT</p>
+            <h2>{deleteTarget.name}</h2>
+            {Number(deleteTarget.activeOrderCount || 0) > 0 ? (
+              <p className="form-error">This product is linked to {deleteTarget.activeOrderCount} active order(s). Cancel or complete those orders first, or mark the product as Discontinued.</p>
+            ) : Number(deleteTarget.closedOrderCount || 0) > 0 ? (
+              <p>This product is linked to {deleteTarget.closedOrderCount} completed/cancelled order(s). Use <strong>Force Delete</strong> to permanently remove it and its linked closed order items.</p>
+            ) : (
+              <p>This product is not linked to any orders. Click <strong>Normal Delete</strong> to remove it permanently.</p>
+            )}
+            {deleteError && <p className="form-error" role="alert">{deleteError}</p>}
+            <div className="modal-actions">
+              <button className="button button-secondary" type="button" onClick={() => setDeleteTarget(null)} disabled={submitting}>Cancel / Back</button>
+              {Number(deleteTarget.activeOrderCount || 0) === 0 && Number(deleteTarget.closedOrderCount || 0) === 0 && (
+                <button className="button button-primary" type="button" onClick={() => confirmDeleteProduct(false)} disabled={submitting}>{submitting ? 'Deleting…' : 'Normal Delete'}</button>
+              )}
+              {Number(deleteTarget.activeOrderCount || 0) === 0 && Number(deleteTarget.closedOrderCount || 0) > 0 && (
+                <button className="button button-primary" type="button" onClick={() => confirmDeleteProduct(true)} disabled={submitting}>{submitting ? 'Deleting…' : 'Force Delete'}</button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      {resetTarget && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !submitting) setResetTarget(null) }}>
+          <form className="edit-modal" onSubmit={submitAdminPasswordReset}>
+            <button className="modal-close" type="button" aria-label="Close" onClick={() => setResetTarget(null)} disabled={submitting}>×</button>
+            <p className="eyebrow">RESET PASSWORD</p>
+            <h2>{resetTarget.name}</h2>
+            <p>{resetTarget.email}</p>
+            <label className="field-label">Set Password by Admin <span>*</span>
+              <input type="text" required minLength="6" maxLength="256" value={adminPassword} onChange={(event) => setAdminPassword(event.target.value)} placeholder="Enter new password (min 6 characters)" />
+            </label>
+            {resetError && <p className="form-error" role="alert">{resetError}</p>}
+            <div className="modal-actions">
+              <button className="button button-secondary" type="button" onClick={() => setResetTarget(null)} disabled={submitting}>Cancel / Back</button>
+              <button className="button button-primary" type="submit" disabled={submitting}>{submitting ? 'Saving…' : 'Save password'}</button>
+            </div>
+          </form>
+        </div>
+      )}
+      <footer className="site-footer">
+        <div className="footer-left">
+          <div className="footer-brand">
+            <img className="footer-logo" src={companyLogo} alt="" />
+            <strong>S S Technologies</strong>
+          </div>
+          <span className="footer-copy">© {new Date().getFullYear()} S S Technologies</span>
+        </div>
+        <span className="footer-tagline">Smart Technology. Smarter Solutions.</span>
+        <div className="footer-help">
+          <strong>Need help?</strong>
+          <div className="footer-help-cols">
+            <div className="footer-help-col">
+              <a href="tel:02240066213">022-40066213</a>
+              <a href="tel:+917718953563">+91 7718953563</a>
+            </div>
+            <div className="footer-help-col">
+              <a className="footer-email" href="mailto:info@s-stechnologies.com">info@s-stechnologies.com</a>
+            </div>
+          </div>
+        </div>
+      </footer>
     </div>
   )
 }
