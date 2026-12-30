@@ -292,9 +292,48 @@ app.use(
     },
   }),
 )
+const rateLimitBuckets = new Map()
+
+function createRateLimiter({ max, windowMs, message }) {
+  return (request, response, next) => {
+    const key = `${request.path}:${request.ip || request.socket?.remoteAddress || 'unknown'}`
+    const now = Date.now()
+    const recent = (rateLimitBuckets.get(key) || []).filter((ts) => now - ts < windowMs)
+    if (recent.length >= max) {
+      response.status(429).json({ error: message })
+      return
+    }
+    recent.push(now)
+    rateLimitBuckets.set(key, recent)
+    if (rateLimitBuckets.size > 5000) {
+      for (const [k, timestamps] of rateLimitBuckets) {
+        if (!timestamps.some((ts) => now - ts < windowMs)) rateLimitBuckets.delete(k)
+      }
+    }
+    next()
+  }
+}
+
+const loginRateLimit = createRateLimiter({
+  max: 10,
+  windowMs: 15 * 60 * 1000,
+  message: 'Too many sign-in attempts. Please wait 15 minutes and try again.',
+})
+
+const submissionRateLimit = createRateLimiter({
+  max: 12,
+  windowMs: 15 * 60 * 1000,
+  message: 'Too many submissions from your network. Please wait a few minutes and try again.',
+})
+
 app.use((_request, response, next) => {
   response.setHeader('X-Content-Type-Options', 'nosniff')
+  response.setHeader('X-Frame-Options', 'DENY')
   response.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
+  response.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+  if (process.env.NODE_ENV === 'production' || isVercel) {
+    response.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload')
+  }
   next()
 })
 
@@ -540,7 +579,7 @@ app.get('/api/auth/me', async (request, response, next) => {
   }
 })
 
-app.post('/api/auth/login', requireSameOrigin, async (request, response, next) => {
+app.post('/api/auth/login', requireSameOrigin, loginRateLimit, async (request, response, next) => {
   try {
     const credentialCount = Number(
       (await db.get('SELECT COUNT(*) AS count FROM employee_credentials'))?.count || 0,
@@ -753,7 +792,7 @@ app.get('/api/services', async (_request, response, next) => {
   }
 })
 
-app.post('/api/tickets', upload.single('attachment'), async (request, response, next) => {
+app.post('/api/tickets', submissionRateLimit, upload.single('attachment'), async (request, response, next) => {
   let savedAttachmentPath = null
   let savedBlobUrl = null
   try {
@@ -860,7 +899,7 @@ app.post('/api/tickets', upload.single('attachment'), async (request, response, 
   }
 })
 
-app.post('/api/orders', async (request, response, next) => {
+app.post('/api/orders', submissionRateLimit, async (request, response, next) => {
   try {
     const customerName = text(request.body.customerName, 'Customer name', 120)
     const email = emailAddress(request.body.email)
