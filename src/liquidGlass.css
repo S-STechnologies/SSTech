@@ -522,6 +522,56 @@ td {
   overflow-wrap: anywhere;
 }
 
+.employee-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.barcode-cta-button {
+  min-height: clamp(46px, 3.2vw, 52px);
+  padding: 10px clamp(18px, 1.8vw, 26px);
+  gap: 10px;
+  border-radius: 14px;
+  font-size: clamp(12.5px, 0.85vw, 14.5px);
+  font-weight: 700;
+  letter-spacing: 0.55px;
+  text-decoration: none;
+  text-transform: uppercase;
+  text-align: center;
+  line-height: 1.2;
+}
+
+.barcode-cta-button svg {
+  flex: 0 0 auto;
+}
+
+.signout-error-banner {
+  width: min(var(--content-max), calc(100% - 32px));
+  margin: 10px auto 0;
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-radius: 14px;
+  background: rgba(253, 232, 232, 0.9);
+  border: 1px solid rgba(169, 79, 80, 0.25);
+  color: #a94f50;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.banner-close {
+  border: 0;
+  background: transparent;
+  color: #a94f50;
+  font-size: 20px;
+  line-height: 1;
+  padding: 0 4px;
+}
+
 /* 9. Responsive adjustments for Floating Header */
 @media (max-width: 1280px) {
   .brand small {
@@ -551,6 +601,20 @@ td {
     margin: 10px auto 0;
     border-radius: 18px;
     padding: 8px 12px;
+  }
+
+  .employee-heading-actions {
+    width: 100%;
+    align-items: center;
+  }
+
+  .barcode-cta-button {
+    flex: 1 1 220px;
+    min-height: 46px;
+    padding: 11px 14px;
+    font-size: 12px;
+    letter-spacing: 0.4px;
+    gap: 8px;
   }
 
   .site-footer {
@@ -604,6 +668,10 @@ td {
 }
 
 @media print {
+  .employee-heading-actions,
+  .signout-error-banner {
+    display: none !important;
+  }
   body,
   .app-shell {
     background: #fff !important;

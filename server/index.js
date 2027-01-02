@@ -55,6 +55,11 @@ if (process.env.NODE_ENV !== 'production') {
       allowedAppOrigins.add(aliasUrl.origin)
     }
   }
+  const localApiHost = host === '0.0.0.0' ? '127.0.0.1' : host
+  allowedAppOrigins.add(`http://${localApiHost}:${port}`)
+  if (localHostAliases[localApiHost]) {
+    allowedAppOrigins.add(`http://${localHostAliases[localApiHost]}:${port}`)
+  }
 }
 
 const appPublicUrl = (
@@ -671,16 +676,25 @@ app.post('/api/auth/login', requireSameOrigin, loginRateLimit, async (request, r
 })
 
 app.post('/api/auth/logout', requireSameOrigin, (request, response, next) => {
+  const clearSessionCookie = () => {
+    response.clearCookie('sst.sid', {
+      path: '/',
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production' || isVercel,
+      sameSite: 'lax',
+    })
+  }
+  if (!request.session) {
+    clearSessionCookie()
+    response.status(204).end()
+    return
+  }
   request.session.destroy((error) => {
     if (error) {
       next(error)
       return
     }
-    response.clearCookie('sst.sid', {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production' || isVercel,
-      sameSite: 'lax',
-    })
+    clearSessionCookie()
     response.status(204).end()
   })
 })

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { Barcode, ArrowUpRight } from 'lucide-react'
 import companyLogo from './assets/company-logo.png'
 import { calculateItemTotals, calculateQuoteSummary } from './data/portalData'
 import { downloadQuotationPdf, printQuotation } from './utils/quotationDocument'
@@ -106,6 +107,8 @@ function App() {
   const [resetTarget, setResetTarget] = useState(null)
   const [adminPassword, setAdminPassword] = useState('')
   const [resetError, setResetError] = useState('')
+  const [signingOut, setSigningOut] = useState(false)
+  const [signOutError, setSignOutError] = useState('')
 
   function beginSubmit() {
     if (submittingRef.current) return false
@@ -388,16 +391,35 @@ function App() {
   }
 
   async function signOut() {
+    if (signingOut) return
+    setSigningOut(true)
+    setSignOutError('')
+    setDashboardError('')
     try {
       await api('/auth/logout', { method: 'POST' })
       setEmployee(null)
       setEmployeeList([])
       setRecordsByQueue({})
       setSummary(emptySummary)
+      setEditing(null)
+      setDeleteTarget(null)
+      setResetTarget(null)
+      setManagementDraft(null)
+      setManagementLink('')
+      setManagementUsers([])
+      setDashboardError('')
+      setImportMessage('')
+      setFormError('')
+      setActiveOrder(null)
+      setActiveTicket(null)
       setSection('orders')
       setQueue('tickets')
     } catch (error) {
-      setLoginError(error.message)
+      const message = error?.message || 'Could not sign out. Please try again.'
+      setSignOutError(message)
+      setDashboardError(message)
+    } finally {
+      setSigningOut(false)
     }
   }
 
@@ -1006,7 +1028,19 @@ function App() {
       <section className="employee-page">
         <div className="employee-heading">
           <div><p className="eyebrow">S S Technologies · OPERATIONS</p><h1>Welcome, {employee.name.split(' ')[0]}.</h1><p>{employee.email} · {employee.role}</p></div>
-          <span className="date-chip">{employee.role}</span>
+          <div className="employee-heading-actions">
+            <a
+              className="button button-primary barcode-cta-button"
+              href="https://sstech-qr.vercel.app/print-qr"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <Barcode size={20} aria-hidden="true" />
+              <span>PRINT BARCODES FOR PRODUCTS</span>
+              <ArrowUpRight size={18} aria-hidden="true" />
+            </a>
+            <span className="date-chip">{employee.role}</span>
+          </div>
         </div>
         <div className="metric-grid">
           {metrics.map(([label, count, target]) => (
@@ -1353,12 +1387,18 @@ function App() {
         </nav>
         <div className="header-right">
           {employee ? (
-            <button className="account-button" onClick={signOut}><span className="avatar">{employee.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</span><span>{employee.name} <small>Sign out</small></span></button>
+            <button type="button" className="account-button" onClick={signOut} disabled={signingOut}><span className="avatar">{employee.name.split(' ').map((part) => part[0]).join('').slice(0, 2)}</span><span>{employee.name} <small>{signingOut ? 'Signing out…' : 'Sign out'}</small></span></button>
           ) : (
-            <button className="login-shortcut" onClick={() => setSection('employees')}>Employee login <span aria-hidden="true">↗</span></button>
+            <button type="button" className="login-shortcut" onClick={() => setSection('employees')}>Employee login <span aria-hidden="true">↗</span></button>
           )}
         </div>
       </header>
+      {signOutError && (
+        <div className="signout-error-banner" role="alert">
+          <span>{signOutError}</span>
+          <button type="button" className="banner-close" aria-label="Dismiss" onClick={() => setSignOutError('')}>×</button>
+        </div>
+      )}
       <main>
         {loading && <p className="loading-message">Connecting to S.S. Technologies services…</p>}
         {!loading && setupToken && renderPasswordSetup()}
