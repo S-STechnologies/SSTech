@@ -559,12 +559,32 @@ async function adjustOrderStock(tx, orderId, direction) {
   return true
 }
 
-app.get('/api/health', (_request, response) => {
-  response.json({
-    status: 'ok',
-    localAuthConfigured: localEmployeeAccounts.length > 0,
-    blobStorageConfigured: Boolean(blobToken),
-  })
+function todayBusinessDate() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
+}
+
+async function hasActiveAuthCredentials() {
+  const row = await db.get(`
+    SELECT COUNT(*) AS count
+    FROM employee_credentials c
+    JOIN employees e ON e.email = c.employee_email
+    WHERE e.is_active = 1
+  `)
+  return Number(row?.count || 0) > 0
+}
+
+app.get('/api/health', async (_request, response, next) => {
+  try {
+    const authConfigured = await hasActiveAuthCredentials()
+    response.json({
+      status: 'ok',
+      authConfigured,
+      localAuthConfigured: authConfigured,
+      blobStorageConfigured: Boolean(blobToken),
+    })
+  } catch (error) {
+    next(error)
+  }
 })
 
 app.get('/api/auth/me', async (request, response, next) => {
@@ -921,7 +941,7 @@ app.post('/api/orders', submissionRateLimit, async (request, response, next) => 
       (!/^\d{4}-\d{2}-\d{2}$/.test(expectedDelivery) ||
         Number.isNaN(parsedDeliveryDate.getTime()) ||
         parsedDeliveryDate.toISOString().slice(0, 10) !== expectedDelivery ||
-        expectedDelivery < new Date().toISOString().slice(0, 10))
+        expectedDelivery < todayBusinessDate())
     ) {
       throw Object.assign(
         new Error('Expected delivery must be a valid current or future date.'),
@@ -1095,12 +1115,16 @@ app.get('/api/management/summary', async (_request, response, next) => {
       openTickets,
       resolvedTickets,
       totalCustomers,
+      totalProducts,
+      totalServices,
     ] = await Promise.all([
       count('SELECT COUNT(*) AS count FROM orders'),
       count("SELECT COUNT(*) AS count FROM orders WHERE status IN ('NEW', 'PROCESSING')"),
       count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Open', 'In Progress', 'Pending')"),
       count("SELECT COUNT(*) AS count FROM tickets WHERE status IN ('Resolved', 'Closed')"),
       count('SELECT COUNT(*) AS count FROM customers'),
+      count('SELECT COUNT(*) AS count FROM products'),
+      count('SELECT COUNT(*) AS count FROM services'),
     ])
     response.json({
       totalOrders,
@@ -1108,6 +1132,8 @@ app.get('/api/management/summary', async (_request, response, next) => {
       openTickets,
       resolvedTickets,
       totalCustomers,
+      totalProducts,
+      totalServices,
     })
   } catch (error) {
     next(error)
@@ -1620,8 +1646,8 @@ app.post(
           ? request.body.newPassword
           : ''
       if (newPassword) {
-        if (newPassword.length < 6 || newPassword.length > 256) {
-          response.status(400).json({ error: 'Password must be between 6 and 256 characters.' })
+        if (!newPassword.trim() || newPassword.length < 6 || newPassword.length > 256) {
+          response.status(400).json({ error: 'Password must be between 6 and 256 non-whitespace characters.' })
           return
         }
         const { salt, hash } = hashEmployeePassword(newPassword)
@@ -1692,6 +1718,204 @@ app.get('/api/management/orders/:id', requireEmployee, async (request, response,
       [request.params.id],
     )
     response.json({ ...order, items })
+  } catch (error) {
+    next(error)
+  }
+})
+
+function parseSalesCalculationInput(body) {
+  const productRef = text(body?.productRef, 'Product Name / ID / Model', 200)
+  const purchaseAmount = Number(body?.purchaseAmount)
+  const sellingAmount = Number(body?.sellingAmount)
+  const commissionType = body?.commissionType === 'percent' ? 'percent' : 'fixed'
+  const rawCommission =
+    body?.commissionValue === '' || body?.commissionValue == null
+      ? 0
+      : Number(body.commissionValue)
+  const rawCourier =
+    body?.courierCharges === '' || body?.courierCharges == null
+      ? 0
+      : Number(body.courierCharges)
+
+  if (!Number.isFinite(purchaseAmount) || purchaseAmount < 0) {
+    throw Object.assign(new Error('Purchase amount must be a valid non-negative number.'), {
+      status: 400,
+    })
+  }
+  if (!Number.isFinite(sellingAmount) || sellingAmount < 0) {
+    throw Object.assign(new Error('Selling amount must be a valid non-negative number.'), {
+      status: 400,
+    })
+  }
+  if (!Number.isFinite(rawCommission) || rawCommission < 0) {
+    throw Object.assign(new Error('Commission must be a valid non-negative number.'), {
+      status: 400,
+    })
+  }
+  if (commissionType === 'percent' && rawCommission > 100) {
+    throw Object.assign(new Error('Commission percentage must be between 0 and 100.'), {
+      status: 400,
+    })
+  }
+  if (!Number.isFinite(rawCourier) || rawCourier < 0) {
+    throw Object.assign(new Error('Courier charges must be a valid non-negative number.'), {
+      status: 400,
+    })
+  }
+
+  // Exact required formula: Commission is stored separately and excluded from profit.
+  const totalProfit = Number((sellingAmount - purchaseAmount - rawCourier).toFixed(2))
+  const profitMargin =
+    sellingAmount > 0
+      ? Number(((totalProfit / sellingAmount) * 100).toFixed(2))
+      : 0
+
+  return {
+    productRef,
+    purchaseAmount,
+    sellingAmount,
+    commissionType,
+    commissionValue: rawCommission,
+    courierCharges: rawCourier,
+    totalProfit,
+    profitMargin,
+  }
+}
+
+app.get('/api/management/sales-calculations', async (request, response, next) => {
+  try {
+    const rows = await db.all(`
+      SELECT id, product_ref AS productRef,
+        purchase_amount AS purchaseAmount,
+        selling_amount AS sellingAmount,
+        commission_type AS commissionType,
+        commission_value AS commissionValue,
+        courier_charges AS courierCharges,
+        total_profit AS totalProfit,
+        profit_margin AS profitMargin,
+        created_by_employee AS createdByEmployee,
+        created_at AS createdAt,
+        updated_at AS updatedAt
+      FROM sales_calculations
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT 500
+    `)
+    const search = String(request.query.q || '').trim().toLowerCase()
+    response.json(
+      search
+        ? rows.filter((row) =>
+            [row.id, row.productRef, row.createdByEmployee].some((value) =>
+              String(value ?? '').toLowerCase().includes(search),
+            ),
+          )
+        : rows,
+    )
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.post('/api/management/sales-calculations', async (request, response, next) => {
+  try {
+    const entry = parseSalesCalculationInput(request.body)
+    const id = newRecordId('SST-SAL')
+    await db.run(
+      `INSERT INTO sales_calculations
+        (id, product_ref, purchase_amount, selling_amount,
+         commission_type, commission_value, courier_charges,
+         total_profit, profit_margin, created_by_employee)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        entry.productRef,
+        entry.purchaseAmount,
+        entry.sellingAmount,
+        entry.commissionType,
+        entry.commissionValue,
+        entry.courierCharges,
+        entry.totalProfit,
+        entry.profitMargin,
+        request.session.employee.email,
+      ],
+    )
+    const saved = await db.get(
+      `SELECT id, product_ref AS productRef,
+        purchase_amount AS purchaseAmount,
+        selling_amount AS sellingAmount,
+        commission_type AS commissionType,
+        commission_value AS commissionValue,
+        courier_charges AS courierCharges,
+        total_profit AS totalProfit,
+        profit_margin AS profitMargin,
+        created_by_employee AS createdByEmployee,
+        created_at AS createdAt,
+        updated_at AS updatedAt
+      FROM sales_calculations WHERE id = ?`,
+      [id],
+    )
+    response.status(201).json(saved)
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.put('/api/management/sales-calculations/:id', async (request, response, next) => {
+  try {
+    const entry = parseSalesCalculationInput(request.body)
+    const result = await db.run(
+      `UPDATE sales_calculations
+      SET product_ref = ?, purchase_amount = ?, selling_amount = ?,
+        commission_type = ?, commission_value = ?, courier_charges = ?,
+        total_profit = ?, profit_margin = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?`,
+      [
+        entry.productRef,
+        entry.purchaseAmount,
+        entry.sellingAmount,
+        entry.commissionType,
+        entry.commissionValue,
+        entry.courierCharges,
+        entry.totalProfit,
+        entry.profitMargin,
+        request.params.id,
+      ],
+    )
+    if (!result.changes) {
+      response.status(404).json({ error: 'Sales calculation record was not found.' })
+      return
+    }
+    const updated = await db.get(
+      `SELECT id, product_ref AS productRef,
+        purchase_amount AS purchaseAmount,
+        selling_amount AS sellingAmount,
+        commission_type AS commissionType,
+        commission_value AS commissionValue,
+        courier_charges AS courierCharges,
+        total_profit AS totalProfit,
+        profit_margin AS profitMargin,
+        created_by_employee AS createdByEmployee,
+        created_at AS createdAt,
+        updated_at AS updatedAt
+      FROM sales_calculations WHERE id = ?`,
+      [request.params.id],
+    )
+    response.json(updated)
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.delete('/api/management/sales-calculations/:id', async (request, response, next) => {
+  try {
+    const result = await db.run(
+      'DELETE FROM sales_calculations WHERE id = ?',
+      [request.params.id],
+    )
+    if (!result.changes) {
+      response.status(404).json({ error: 'Sales calculation record was not found.' })
+      return
+    }
+    response.status(204).end()
   } catch (error) {
     next(error)
   }
@@ -1785,7 +2009,15 @@ app.get('/api/management/tickets/:id/attachment', async (request, response, next
     if (!resolvedPath.startsWith(`${uploadDirectory}${path.sep}`)) {
       throw new Error('Ticket attachment path is outside the attachment storage directory.')
     }
-    await readFile(resolvedPath)
+    try {
+      await readFile(resolvedPath)
+    } catch (readError) {
+      if (readError.code === 'ENOENT') {
+        response.status(404).json({ error: 'Attachment file was not found.' })
+        return
+      }
+      throw readError
+    }
     response.download(resolvedPath, row.attachment_name, (error) => {
       if (error) next(error)
     })
@@ -2275,12 +2507,13 @@ app.use((error, _request, response, next) => {
 
 if (!isVercel) {
   ensureInitialized()
-    .then(() => {
+    .then(async () => {
+      const authConfigured = await hasActiveAuthCredentials()
       app.listen(port, host, () => {
         console.log(`S.S. Technologies API listening on ${host}:${port}`)
-        if (localEmployeeAccounts.length === 0) {
+        if (!authConfigured) {
           console.warn(
-            'Employee sign-in is disabled until EMPLOYEE_ACCOUNTS_JSON or .employee-accounts.json is configured.',
+            'Employee sign-in is disabled until active credentials exist in Turso, EMPLOYEE_ACCOUNTS_JSON, or .employee-accounts.json.',
           )
         }
       })

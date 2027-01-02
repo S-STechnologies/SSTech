@@ -221,6 +221,20 @@ const schemaStatements = [
     name TEXT PRIMARY KEY,
     applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`,
+  `CREATE TABLE IF NOT EXISTS sales_calculations (
+    id TEXT PRIMARY KEY,
+    product_ref TEXT NOT NULL,
+    purchase_amount REAL NOT NULL CHECK (purchase_amount >= 0),
+    selling_amount REAL NOT NULL CHECK (selling_amount >= 0),
+    commission_type TEXT NOT NULL DEFAULT 'fixed' CHECK (commission_type IN ('percent', 'fixed')),
+    commission_value REAL NOT NULL DEFAULT 0 CHECK (commission_value >= 0),
+    courier_charges REAL NOT NULL DEFAULT 0 CHECK (courier_charges >= 0),
+    total_profit REAL NOT NULL,
+    profit_margin REAL NOT NULL,
+    created_by_employee TEXT REFERENCES employees(email) ON UPDATE CASCADE ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`,
   'CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id)',
   'CREATE INDEX IF NOT EXISTS idx_tickets_customer ON tickets(customer_id)',
   'CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status)',
@@ -228,6 +242,7 @@ const schemaStatements = [
   'CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id)',
   'CREATE INDEX IF NOT EXISTS idx_ticket_history_ticket ON ticket_history(ticket_id)',
   'CREATE INDEX IF NOT EXISTS idx_employee_setup_email ON employee_password_setup_tokens(employee_email)',
+  'CREATE INDEX IF NOT EXISTS idx_sales_calculations_created ON sales_calculations(created_at)',
 ]
 
 let initPromise = null

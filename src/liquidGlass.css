@@ -10,7 +10,7 @@
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 
@@ -68,7 +68,8 @@ main > section {
   width: min(var(--content-max), calc(100% - 32px));
   margin: 12px auto 0;
   min-height: clamp(64px, 4.6vw, 78px);
-  padding: 6px clamp(16px, 2vw, 28px);
+  padding: 6px clamp(14px, 1.6vw, 24px);
+  gap: clamp(10px, 1.5vw, 24px);
   border-radius: 22px;
   background: rgba(255, 255, 255, 0.62);
   -webkit-backdrop-filter: var(--glass-blur-heavy);
@@ -81,18 +82,46 @@ main > section {
   transition: box-shadow 0.28s var(--ease-apple), background 0.28s var(--ease-apple);
 }
 
+.brand {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.company-logo {
+  width: clamp(72px, 6.2vw, 108px);
+  height: clamp(38px, 3.3vw, 56px);
+}
+
+.header-right {
+  flex: 0 0 auto;
+  margin-left: auto;
+  gap: 10px;
+}
+
 .main-nav {
+  flex: 0 1 auto;
+  min-width: 0;
   align-items: center;
   align-self: center;
-  gap: 6px;
+  gap: 4px;
   padding: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-radius: 999px;
   background: rgba(0, 27, 61, 0.05);
   border: 1px solid rgba(255, 255, 255, 0.55);
 }
 
+.main-nav::-webkit-scrollbar {
+  display: none;
+}
+
 .nav-link {
-  padding: 9px 15px;
+  flex: 0 0 auto;
+  padding: 8px clamp(10px, 0.9vw, 14px);
+  font-size: clamp(11px, 0.72vw, 13px);
+  letter-spacing: 0.4px;
+  white-space: nowrap;
   border-radius: 999px;
   color: #354c66;
   transition: background 0.22s var(--ease-apple), color 0.22s var(--ease-apple), transform 0.2s var(--ease-apple), box-shadow 0.22s var(--ease-apple);
@@ -144,7 +173,9 @@ main > section {
 }
 
 .account-button {
+  flex: 0 0 auto;
   padding: 5px 12px 5px 6px;
+  white-space: nowrap;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.56);
   border: 1px solid var(--glass-border);
@@ -230,6 +261,10 @@ main > section {
 }
 
 .login-panel {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
   background: rgba(255, 255, 255, 0.42);
 }
 
@@ -480,7 +515,34 @@ td {
   color: var(--color-primary);
 }
 
+.sales-ref-cell {
+  white-space: normal;
+  min-width: 190px;
+  max-width: 300px;
+  overflow-wrap: anywhere;
+}
+
 /* 9. Responsive adjustments for Floating Header */
+@media (max-width: 1280px) {
+  .brand small {
+    display: none;
+  }
+}
+
+@media (max-width: 1120px) {
+  .topbar {
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding: 8px 16px;
+  }
+
+  .main-nav {
+    order: 3;
+    flex: 1 0 100%;
+    justify-content: center;
+  }
+}
+
 @media (max-width: 680px) {
   .topbar {
     position: relative;
@@ -509,12 +571,15 @@ td {
   }
 
   .main-nav {
+    flex-wrap: wrap;
+    justify-content: center;
+    overflow-x: visible;
     border-radius: 14px;
-    padding: 3px;
+    padding: 4px;
   }
 
   .nav-link {
-    padding: 8px 10px;
+    padding: 7px 10px;
   }
 
   .panel,

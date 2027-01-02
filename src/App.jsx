@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import companyLogo from './assets/company-logo.png'
 import { calculateItemTotals, calculateQuoteSummary } from './data/portalData'
 import { downloadQuotationPdf, printQuotation } from './utils/quotationDocument'
+import SalesCalculationSection from './components/SalesCalculationSection'
 import './App.css'
 
 const emptySummary = {
@@ -10,7 +11,12 @@ const emptySummary = {
   openTickets: 0,
   resolvedTickets: 0,
   totalCustomers: 0,
+  totalProducts: 0,
+  totalServices: 0,
 }
+
+const todayBusinessDate = () =>
+  new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date())
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
 
@@ -208,6 +214,18 @@ function App() {
     }
   }, [employee, section])
 
+  useEffect(() => {
+    if (!editing && !deleteTarget && !resetTarget) return undefined
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape' || submittingRef.current) return
+      if (resetTarget) setResetTarget(null)
+      else if (deleteTarget) setDeleteTarget(null)
+      else if (editing) setEditing(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [editing, deleteTarget, resetTarget])
+
   const orderSummary = useMemo(
     () =>
       calculateQuoteSummary(
@@ -223,8 +241,8 @@ function App() {
   const queues = [
     { id: 'tickets', label: 'Support tickets', count: summary.openTickets },
     { id: 'orders', label: 'Orders', count: summary.totalOrders },
-    { id: 'products', label: 'Products', count: products.length },
-    { id: 'services', label: 'Services', count: services.length },
+    { id: 'products', label: 'Products', count: summary.totalProducts ?? products.length },
+    { id: 'services', label: 'Services', count: summary.totalServices ?? services.length },
     { id: 'customers', label: 'Customers', count: summary.totalCustomers || 0 },
   ]
 
@@ -307,6 +325,15 @@ function App() {
         items: orderedItems,
       })
       setCart([])
+      if (employee) {
+        api('/management/summary').then(setSummary).catch(() => {})
+        setRecordsByQueue((current) => {
+          const next = { ...current }
+          delete next.orders
+          delete next.customers
+          return next
+        })
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' })
     } catch (error) {
       setFormError(error.message)
@@ -343,6 +370,15 @@ function App() {
         ...ticket,
         customerName: String(form.get('customerName')),
       })
+      if (employee) {
+        api('/management/summary').then(setSummary).catch(() => {})
+        setRecordsByQueue((current) => {
+          const next = { ...current }
+          delete next.tickets
+          delete next.customers
+          return next
+        })
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' })
     } catch (error) {
       setFormError(error.message)
@@ -662,11 +698,16 @@ function App() {
         `/management/products/${encodeURIComponent(deleteTarget.id)}${force ? '?force=true' : ''}`,
         { method: 'DELETE' },
       )
-      setRecordsByQueue((current) => ({
-        ...current,
-        products: (current.products || []).filter((record) => record.id !== deleteTarget.id),
-      }))
+      setRecordsByQueue((current) => {
+        const next = {
+          ...current,
+          products: (current.products || []).filter((record) => record.id !== deleteTarget.id),
+        }
+        if (force) delete next.orders
+        return next
+      })
       setProducts(await api('/products'))
+      setSummary(await api('/management/summary'))
       setDeleteTarget(null)
     } catch (error) {
       setDeleteError(error.message)
@@ -811,7 +852,7 @@ function App() {
               <label className="field-label">Company name<input name="company" autoComplete="organization" placeholder="Your company" /></label>
               <label className="field-label">Work email <span>*</span><input type="email" name="email" autoComplete="email" placeholder="you@company.com" required /></label>
               <label className="field-label">Phone number <span>*</span><input type="tel" name="phone" autoComplete="tel" placeholder="+91 98765 43210" required /></label>
-              <label className="field-label">Expected delivery date<input type="date" name="expectedDelivery" min={new Date().toISOString().slice(0, 10)} /></label>
+              <label className="field-label">Expected delivery date<input type="date" name="expectedDelivery" min={todayBusinessDate()} /></label>
               <label className="field-label field-wide">Billing address <span>*</span><textarea name="address" autoComplete="street-address" rows="2" placeholder="Street, city, state, PIN code" required /></label>
               <label className="field-label field-wide">Delivery address <span>*</span><textarea name="deliveryAddress" rows="2" placeholder="Where should we deliver?" required /></label>
             </div>
@@ -914,7 +955,7 @@ function App() {
             </label>
             <label className="field-label field-wide">Subject <span>*</span><input name="subject" placeholder="A short summary of the issue" required maxLength="200" /></label>
             <label className="field-label field-wide">Detailed issue description <span>*</span><textarea name="description" rows="7" placeholder="Explain what happened, which device or service is affected, and any troubleshooting you have tried…" required maxLength="10000" /></label>
-            <label className="field-label field-wide">Attachment <span className="optional-label">(optional · max 10 MB)</span><input type="file" name="attachment" accept=".jpg,.jpeg,.png,.webp,.pdf,.doc,.docx" /></label>
+            <label className="field-label field-wide"><div className="field-label-head">Attachment <small className="optional-label">(optional · max 4 MB)</small></div><input type="file" name="attachment" accept=".jpg,.jpeg,.png,.webp,.pdf,.doc,.docx" /></label>
           </div>
           {formError && <p className="form-error" role="alert">{formError}</p>}
           <div className="submit-row">
@@ -1307,6 +1348,7 @@ function App() {
           <button className={section === 'orders' && clientMode === 'support' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('orders'); setClientMode('support'); setActiveTicket(null); setFormError('') }}>Ticket</button>
           <button className={section === 'about' ? 'nav-link active' : 'nav-link'} onClick={() => { setSection('about'); setFormError('') }}>About Us</button>
           <button className={section === 'employees' ? 'nav-link active' : 'nav-link'} onClick={() => setSection('employees')}>Employees</button>
+          {employee && <button className={section === 'sales-calculation' ? 'nav-link active' : 'nav-link'} onClick={() => setSection('sales-calculation')}>Sales Calculation</button>}
           {employee?.role === 'Admin' && <button className={section === 'user-management' ? 'nav-link active' : 'nav-link'} onClick={() => { setManagementLoading(true); setSection('user-management') }}>User Management</button>}
         </nav>
         <div className="header-right">
@@ -1324,6 +1366,7 @@ function App() {
         {!loading && !setupToken && section === 'orders' && clientMode === 'support' && renderSupport()}
         {!loading && !setupToken && section === 'about' && renderAbout()}
         {!loading && !setupToken && section === 'employees' && renderEmployeeDashboard()}
+        {!loading && !setupToken && section === 'sales-calculation' && employee && <SalesCalculationSection api={api} />}
         {!loading && !setupToken && section === 'user-management' && renderEmployeeManagement()}
       </main>
       {editing && (
@@ -1339,6 +1382,9 @@ function App() {
                 {employee?.role === 'Admin' && employeeList.length > 0 ? (
                   <select value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)}>
                     <option value="">Unassigned</option>
+                    {editing.data.assignedEmployee && !employeeList.some((member) => member.email === editing.data.assignedEmployee) && (
+                      <option value={editing.data.assignedEmployee}>{editing.data.assignedEmployee} (inactive)</option>
+                    )}
                     {employeeList.map((member) => (
                       <option key={member.email} value={member.email}>{member.name} ({member.email})</option>
                     ))}
@@ -1357,6 +1403,9 @@ function App() {
                 {employee?.role === 'Admin' && employeeList.length > 0 ? (
                   <select value={editing.data.assignedEmployee || ''} onChange={(event) => setEditField('assignedEmployee', event.target.value)}>
                     <option value="">Unassigned</option>
+                    {editing.data.assignedEmployee && !employeeList.some((member) => member.email === editing.data.assignedEmployee) && (
+                      <option value={editing.data.assignedEmployee}>{editing.data.assignedEmployee} (inactive)</option>
+                    )}
                     {employeeList.map((member) => (
                       <option key={member.email} value={member.email}>{member.name} ({member.email})</option>
                     ))}
